@@ -11,7 +11,8 @@ use std::cell::LazyCell;
 #[cfg(unix)]
 use std::fmt::Display;
 #[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+#[cfg(windows)]
+use std::fs::Metadata;
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 use std::sync::LazyLock;
@@ -21,10 +22,11 @@ use std::{borrow::Cow, iter};
 use std::{
     ffi::{OsStr, OsString},
     fmt::Write as FmtWrite,
-    fs::{self, DirEntry, FileType, Metadata},
+    fs::{self},
     io::{BufWriter, Stdout, Write},
 };
 
+use crate::meta::{LsFileType, LsMeta};
 use ansi_width::ansi_width;
 use glob::MatchOptions;
 #[cfg(unix)]
@@ -46,11 +48,10 @@ use uucore::libc::{dev_t, major, minor};
 use uucore::{
     error::UResult,
     format::human::human_readable,
-    fs::display_permissions,
-    fsext::metadata_get_time,
-    i18n::decimal::locale_grouping_separator,
-    line_ending::LineEnding,
-    os_str_as_bytes_lossy, os_string_from_vec,
+    fs::display_permissions_unix,
+    fsext::MetadataTimeField,
+    i18n::{UEncoding, get_ctype_encoding},
+    os_str_as_bytes_lossy,
     quoting_style::{QuotingStyle, locale_aware_escape_dir_name, locale_aware_escape_name},
     show,
     time::{FormatSystemTimeFallback, format_system_time},
@@ -218,9 +219,9 @@ fn escape_name_with_locale(name: &OsStr, config: &Config) -> OsString {
     escaped
 }
 
-pub fn should_display(entry: &DirEntry, file_name: &OsStr, config: &Config) -> bool {
+pub fn should_display(file_name: &OsStr, config: &Config) -> bool {
     // check if hidden
-    if config.files == Files::Normal && is_hidden(entry, file_name) {
+    if config.files == Files::Normal && is_hidden(file_name) {
         return false;
     }
 
@@ -611,7 +612,7 @@ fn display_additional_leading_info(
 // a posix-compliant attribute this can be updated...
 #[cfg(unix)]
 fn display_uname<'a>(
-    metadata: &Metadata,
+    metadata: &LsMeta,
     config: &Config,
     uid_cache: &'a mut FxHashMap<u32, String>,
 ) -> &'a String {
@@ -628,7 +629,7 @@ fn display_uname<'a>(
 
 #[cfg(unix)]
 fn display_group<'a>(
-    metadata: &Metadata,
+    metadata: &LsMeta,
     config: &Config,
     gid_cache: &'a mut FxHashMap<u32, String>,
 ) -> &'a String {
@@ -643,7 +644,7 @@ fn display_group<'a>(
 }
 
 #[cfg(not(unix))]
-fn display_uname(_metadata: &Metadata, config: &Config, _uid_cache: &mut ()) -> &'static str {
+fn display_uname(_metadata: &LsMeta, config: &Config, _uid_cache: &mut ()) -> &'static str {
     // No uid to report on this platform; with `-n` fall back to "0" so the
     // output still looks numeric, matching the intent of --numeric-uid-gid.
     if config.long.numeric_uid_gid {
@@ -654,20 +655,30 @@ fn display_uname(_metadata: &Metadata, config: &Config, _uid_cache: &mut ()) -> 
 }
 
 #[cfg(not(unix))]
-fn display_group(_metadata: &Metadata, config: &Config, _gid_cache: &mut ()) -> &'static str {
+fn display_group(_metadata: &LsMeta, config: &Config, _gid_cache: &mut ()) -> &'static str {
     if config.long.numeric_uid_gid {
         return "0";
     }
     "somegroup"
 }
 
+/// Like `uucore::fsext::metadata_get_time` but for `LsMeta`.
+fn lsmeta_get_time(meta: &LsMeta, md_time: MetadataTimeField) -> Option<SystemTime> {
+    match md_time {
+        MetadataTimeField::Change => Some(meta.ctime()),
+        MetadataTimeField::Modification => Some(meta.mtime()),
+        MetadataTimeField::Access => Some(meta.atime()),
+        MetadataTimeField::Birth => meta.as_std_metadata().and_then(|m| m.created().ok()),
+    }
+}
+
 fn display_date(
-    metadata: &Metadata,
+    metadata: &LsMeta,
     config: &Config,
     recent_time_range: &RangeInclusive<SystemTime>,
     out: &mut Vec<u8>,
 ) -> UResult<()> {
-    let Some(time) = metadata_get_time(metadata, config.time) else {
+    let Some(time) = lsmeta_get_time(metadata, config.time) else {
         out.extend(b"???");
         return Ok(());
     };
@@ -682,8 +693,8 @@ fn display_date(
     format_system_time(out, time, fmt, FormatSystemTimeFallback::Integer)
 }
 
-fn display_len_or_rdev(metadata: &Metadata, config: &Config) -> SizeOrDeviceId {
-    #[cfg(all(unix, not(target_os = "illumos")))]
+fn display_len_or_rdev(metadata: &LsMeta, config: &Config) -> SizeOrDeviceId {
+    #[cfg(unix)]
     {
         let ft = metadata.file_type();
         if ft.is_char_device() || ft.is_block_device() {
@@ -778,7 +789,7 @@ fn display_item_name(
     }
 
     let is_long_symlink = config.format == Format::Long
-        && path.file_type().is_some_and(FileType::is_symlink)
+        && path.file_type().is_some_and(LsFileType::is_symlink)
         && !path.must_dereference;
 
     if !is_long_symlink && let Some(c) = indicator_char(path, config.indicator_style) {
@@ -832,7 +843,7 @@ fn display_item_name(
 
                             let target_display = if let Some(style_manager) = style_manager {
                                 let md = match target_data.metadata() {
-                                    Some(md) => Some(Cow::Borrowed(md)),
+                                    Some(md) => md.as_std_metadata().map(Cow::Borrowed),
                                     None => {
                                         target_data.p_buf.symlink_metadata().ok().map(Cow::Owned)
                                     }
@@ -993,7 +1004,7 @@ fn display_item_long(
         let is_acl_set = has_acl(item.path(), item.must_dereference);
         state
             .display_buf
-            .extend(display_permissions(md, true).as_bytes());
+            .extend(display_permissions_unix(md.mode(), true).as_bytes());
         if padding.permissions > PERMISSIONS_WIDTH {
             state
                 .display_buf
@@ -1297,16 +1308,15 @@ fn create_hyperlink(name: &OsStr, path: &PathData) -> OsString {
     ret
 }
 
-#[cfg(windows)]
-fn is_hidden(entry: &DirEntry, _file_name: &OsStr) -> bool {
-    let metadata = entry.metadata().unwrap();
-    let attr = metadata.file_attributes();
-    (attr & 0x2) > 0
-}
-
-#[cfg(not(windows))]
-fn is_hidden(_entry: &DirEntry, file_name: &OsStr) -> bool {
-    file_name.as_encoded_bytes().starts_with(b".")
+fn is_hidden(file_name: &OsStr) -> bool {
+    #[cfg(windows)]
+    {
+        file_name.as_encoded_bytes().starts_with(b".")
+    }
+    #[cfg(not(windows))]
+    {
+        file_name.as_encoded_bytes().starts_with(b".")
+    }
 }
 
 fn update_dired_for_item(
@@ -1325,12 +1335,12 @@ fn update_dired_for_item(
 }
 
 #[cfg(unix)]
-fn display_symlink_count(metadata: &Metadata) -> String {
+fn display_symlink_count(metadata: &LsMeta) -> String {
     metadata.nlink().to_string()
 }
 
 #[cfg(unix)]
-fn display_inode(metadata: &Metadata) -> impl Display {
+fn display_inode(metadata: &LsMeta) -> impl Display {
     metadata.ino().to_string()
 }
 
@@ -1442,6 +1452,52 @@ fn calculate_padding_collection(
                     .max(padding_collections.major);
             }
         }
+    }
+
+    padding_collections
+}
+
+#[cfg(not(unix))]
+fn display_symlink_count(_metadata: &LsMeta) -> String {
+    // Currently not sure of how to get this on Windows, so I'm punting.
+    // Git Bash looks like it may do the same thing.
+    String::from("1")
+}
+
+#[cfg(not(unix))]
+fn calculate_padding_collection(
+    items: &[PathData],
+    config: &Config,
+    state: &mut ListState,
+) -> PaddingCollection {
+    let mut padding_collections = PaddingCollection {
+        link_count: 1,
+        uname: 1,
+        group: 1,
+        context: 1,
+        size: 1,
+        block_size: 1,
+        permissions: PERMISSIONS_WIDTH,
+    };
+
+    for item in items {
+        if config.alloc_size
+            && let Some(md) = item.metadata()
+        {
+            let block_size_len = display_size(get_block_size(md, config), config).len();
+            padding_collections.block_size = block_size_len.max(padding_collections.block_size);
+        }
+
+        let context_len = item.security_context(config).len();
+        let (link_count_len, uname_len, group_len, size_len, _major_len, _minor_len) =
+            display_dir_entry_size(item, config, state);
+        padding_collections.link_count = link_count_len.max(padding_collections.link_count);
+        padding_collections.uname = uname_len.max(padding_collections.uname);
+        padding_collections.group = group_len.max(padding_collections.group);
+        if config.context {
+            padding_collections.context = context_len.max(padding_collections.context);
+        }
+        padding_collections.size = size_len.max(padding_collections.size);
     }
 
     padding_collections

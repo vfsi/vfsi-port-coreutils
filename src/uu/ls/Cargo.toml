@@ -26,6 +26,7 @@ lscolors = { workspace = true }
 rustc-hash = { workspace = true }
 terminal_size = { workspace = true }
 thiserror = { workspace = true }
+vnfs = { path = "/home/ubuntu/vnfs/vnfs", optional = true }
 uucore = { workspace = true, features = [
   "colors",
   "entries",
@@ -69,6 +70,7 @@ harness = false
 diagnostics = ["uucore/diagnostics"]
 selinux = ["dep:selinux", "uucore/selinux"]
 smack = ["uucore/smack"]
+vnfs = ["dep:vnfs"]
 
 [lints]
 workspace = true
