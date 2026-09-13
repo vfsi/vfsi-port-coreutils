@@ -24,6 +24,9 @@ uucore = { workspace = true, features = ["entries", "fs", "quoting-style"] }
 [features]
 diagnostics = ["uucore/diagnostics"]
 
+[features]
+vnfs = ["uu_ls/vnfs"]
+
 [lints]
 workspace = true
 
