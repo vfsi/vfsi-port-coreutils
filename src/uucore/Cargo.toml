@@ -40,6 +40,7 @@ rustc-hash = { workspace = true }
 unicode-width = { workspace = true }
 unit-prefix = { workspace = true, optional = true }
 uucore_procs = { workspace = true }
+vnfs = { workspace = true, optional = true }
 z85 = { workspace = true, optional = true }
 zerocopy = { workspace = true, optional = true, features = ["alloc"] }
 
@@ -256,6 +257,7 @@ update-control = ["parser"]
 utf8 = []
 utmpx = ["time", "time/macros", "libc", "dns-lookup"]
 version-cmp = []
+vnfs = ["dep:vnfs"]
 wide = []
 zeroed-alloc = ["dep:zerocopy"]
 time = ["jiff"]

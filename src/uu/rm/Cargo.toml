@@ -38,6 +38,9 @@ name = "rm"
 path = "src/main.rs"
 required-features = ["uucore/default"]
 
+[features]
+vnfs = ["uucore/vnfs"]
+
 [lints]
 workspace = true
 
