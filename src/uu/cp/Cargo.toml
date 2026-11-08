@@ -67,8 +67,8 @@ name = "cp_bench"
 harness = false
 
 [features]
-feat_selinux = ["selinux", "uucore/selinux"]
-vnfs = ["dep:vnfs"]
+vnfs = ["dep:vnfs", "uucore/vnfs"]
+selinux = ["dep:selinux", "uucore/selinux"]
 
 [lints]
 workspace = true
