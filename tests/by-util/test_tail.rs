@@ -6373,6 +6373,7 @@ fn test_invalid_max_unchanged_stats_is_rejected() {
         new_ucmd!()
             .arg(format!("--max-unchanged-stats={value}"))
             .fails_with_code(1)
+            .no_stdout()
             .stderr_contains("invalid maximum number of unchanged stats between opens: '")
             .stderr_contains(value);
     }
