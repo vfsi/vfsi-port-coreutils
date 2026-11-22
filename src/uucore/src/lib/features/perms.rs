@@ -15,7 +15,7 @@ use crate::{show_error, translate};
 use clap::{Arg, ArgMatches, Command};
 
 use options::traverse;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::collections::HashSet;
 #[cfg(target_os = "linux")]
 use std::ffi::OsStr;
@@ -24,13 +24,11 @@ use std::ffi::OsString;
 #[cfg(not(target_os = "linux"))]
 use walkdir::WalkDir;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::features::fs::FileInformation;
 use crate::features::fs::{metadata_is_root_dir, path_is_root_dir};
-#[cfg(target_os = "linux")]
-use crate::features::safe_traversal::{
-    DirFd, FileInfo, Metadata as TraversalMetadata, PinnedFile, SymlinkBehavior,
-};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use crate::features::safe_traversal::{DirFd, FileInfo, SymlinkBehavior};
 
 use std::fs::Metadata;
 use std::io::Result as IOResult;
@@ -239,7 +237,7 @@ fn report_root(path: &Path) {
 ///
 /// A pathname can be re-pointed between the stat and the open, so comparing
 /// (device, inode) is what detects the swap. The descriptor cannot be re-pointed after.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn fd_is(dir_fd: &DirFd, meta: &Metadata) -> std::io::Result<bool> {
     let opened = FileInfo::from_stat(&dir_fd.fstat()?);
     Ok(opened == FileInfo::new(meta.dev(), meta.ino()))
@@ -299,9 +297,15 @@ impl ChownExecutor {
         // Resolve the operand once. `--from`, `--preserve-root` and the
         // directory-vs-file classification were all decided on `meta`; re-opening the
         // pathname would let a swap apply those decisions to a different object.
-        #[cfg(target_os = "linux")]
-        // We cannot check path.is_dir() here, as this would resolve symlinks
-        let operand_fd = if meta.is_dir() {
+        // On Android, WalkDir 2.5.1 tries to reopen ancestors above the
+        // operand during -L cycle checks. The app may lack read access to
+        // those directories, so use the already-open traversal descriptors.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let use_directory_fds = cfg!(target_os = "linux")
+            || (self.recursive && self.traverse_symlinks == TraverseSymlinks::All);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        // We cannot check path.is_dir() here, as this would resolve symlinks.
+        let operand_fd = if use_directory_fds && meta.is_dir() {
             match DirFd::open(path, SymlinkBehavior::Follow) {
                 Ok(dir_fd) => match fd_is(&dir_fd, &meta) {
                     Ok(true) => Some(dir_fd),
@@ -335,39 +339,7 @@ impl ChownExecutor {
         };
 
         let ret = if self.matched(meta.uid(), meta.gid()) {
-            // Use safe syscalls for root directory to prevent TOCTOU attacks on Linux
-            #[cfg(target_os = "linux")]
-            let chown_result = if let Some(dir_fd) = operand_fd.as_ref() {
-                self.safe_chown_dir(dir_fd, path, &meta)
-                    .map(|_| String::new())
-            } else if meta.is_dir() && self.recursive {
-                // The open failed; safe_dive_into reports it. As with GNU,
-                // a directory that -R cannot read is left alone.
-                Ok(String::new())
-            } else if !matches!(self.filter, IfFrom::All) {
-                // `--from` was judged on `meta`, so change that very file, held
-                // open, and not whatever a rename may have put under `path` since.
-                let held = PinnedFile::open(path, self.dereference.into())
-                    .and_then(|file| self.hold(&meta, file));
-                // Replaced: as with GNU, fail with no error, only -v's line. There is
-                // nothing to recurse into, so return now.
-                let Some(file) = held.transpose() else {
-                    self.report_failed_change(path, &meta);
-                    return 1;
-                };
-                // A file gone since the stat fails the change, as it did by path. Only
-                // the parts asked for are passed, so one changed meanwhile isn't undone.
-                report_chown(
-                    path,
-                    &meta,
-                    self.dest_uid,
-                    self.dest_gid,
-                    self.verbosity.clone(),
-                    |_, _| file?.chown(self.dest_uid, self.dest_gid),
-                )
-            } else {
-                // Change anything else, including a directory that could not
-                // be opened, by name.
+            let change_path_owner = || {
                 wrap_chown(
                     path,
                     &meta,
@@ -378,15 +350,21 @@ impl ChownExecutor {
                 )
             };
 
-            #[cfg(not(target_os = "linux"))]
-            let chown_result = wrap_chown(
-                path,
-                &meta,
-                self.dest_uid,
-                self.dest_gid,
-                self.dereference,
-                self.verbosity.clone(),
-            );
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let chown_result = if use_directory_fds && meta.is_dir() {
+                match operand_fd.as_ref() {
+                    Some(dir_fd) => self
+                        .safe_chown_dir(dir_fd, path, &meta)
+                        .map(|_| String::new()),
+                    // The open failed; safe_dive_into reports it.
+                    None => Ok(String::new()),
+                }
+            } else {
+                change_path_owner()
+            };
+
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let chown_result = change_path_owner();
 
             match chown_result {
                 Ok(n) => {
@@ -414,21 +392,24 @@ impl ChownExecutor {
             )
         };
 
-        if self.recursive {
-            #[cfg(target_os = "linux")]
-            {
-                ret | self.safe_dive_into(&root, &meta, operand_fd)
+        if !self.recursive {
+            return ret;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            ret | self.safe_dive_into(&root, &meta, operand_fd)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            #[cfg(target_os = "android")]
+            if use_directory_fds {
+                return ret | self.safe_dive_into(&root, &meta, operand_fd);
             }
-            #[cfg(not(target_os = "linux"))]
-            {
-                ret | self.dive_into(&root)
-            }
-        } else {
-            ret
+            ret | self.dive_into(&root)
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn safe_chown_dir(&self, dir_fd: &DirFd, path: &Path, meta: &Metadata) -> Result<(), String> {
         std::os::unix::fs::fchown(dir_fd, self.dest_uid, self.dest_gid).map_err(|e| {
             format!(
@@ -484,7 +465,7 @@ impl ChownExecutor {
     }
 
     /// `operand_fd` is the descriptor `traverse` opened and verified against `meta`.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn safe_dive_into<P: AsRef<Path>>(
         &self,
         root: P,
@@ -525,7 +506,7 @@ impl ChownExecutor {
         ret
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn safe_traverse_dir(
         &self,
         dir_fd: &DirFd,
@@ -848,7 +829,7 @@ impl ChownExecutor {
     }
 
     /// Try to open directory with error reporting
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn try_open_dir(&self, path: &Path) -> Option<DirFd> {
         DirFd::open(path, SymlinkBehavior::Follow)
             .map_err(|e| {
@@ -864,7 +845,7 @@ impl ChownExecutor {
 
     /// Report ownership change with proper verbose output
     /// Returns 0 on success
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn report_ownership_change_success(
         &self,
         path: &Path,
@@ -1142,7 +1123,7 @@ mod tests {
     use tempfile::tempdir;
 
     /// `fd_is` must accept the directory that was stat'd and reject anything else.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn test_fd_is_identifies_the_stated_directory() {
         let temp_dir = tempdir().unwrap();
