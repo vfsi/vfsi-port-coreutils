@@ -74,7 +74,8 @@ fn get_doc_file_from_output(output: &str) -> (String, String) {
 }
 
 #[test]
-fn uudoc_check_test() {
+fn uudoc_check_usage() {
+    // Generate once because uudoc writes all pages into the same directory.
     let pages = run_write_doc();
     // assert wrote to the correct file
     let path_test = pages.iter().find(|line| line.contains("test.md")).unwrap();
@@ -94,11 +95,7 @@ test
         ),
         "{correct_path} does not contains the required text"
     );
-}
 
-#[test]
-fn uudoc_check_sums() {
-    let pages = run_write_doc();
     let sums = [
         "md5sum",
         "sha1sum",
