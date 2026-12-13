@@ -17,7 +17,7 @@
 //! before listing.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::SystemTime;
 
@@ -31,8 +31,8 @@ use uucore::translate;
 use uucore::vnfs::Session;
 use vnfs::directory::FsObjId;
 use vnfs::directory::{
-    Attributes, Attrs as Metadata, AttrsOptions, DirectoryListing, FileType as VfType,
-    ListDirControl, TraversalCompletion,
+    Attributes, Attrs as Metadata, DirectoryListing, FileType as VfType, ListDirControl,
+    TraversalCompletion,
 };
 use vnfs::files::{Vfsi, VfsiExt};
 #[cfg(test)]
@@ -166,12 +166,7 @@ fn traverse<F: Vfsi>(
 ) -> io::Result<Usage> {
     let masks = attr_mask(options);
     let root_attrs = backend
-        .attrs_with_options(
-            vroot,
-            AttrsOptions::new()
-                .with_fields(masks)
-                .with_follow_final_symlink(false),
-        )
+        .symlink_attrs_with(vroot, masks)
         .map_err(io::Error::other)?;
 
     let root_id = root_attrs.fs_obj_id().ok_or_else(|| {
@@ -254,13 +249,7 @@ fn traverse_pages(
         parent: usize,
         depth: usize,
     }
-    let print_path = |backend_path: &Path| -> PathBuf {
-        match backend_path.strip_prefix(vroot) {
-            Ok(rest) if rest.as_os_str().is_empty() => path.to_path_buf(),
-            Ok(rest) => path.join(rest),
-            Err(_) => path.to_path_buf(),
-        }
-    };
+    let paths = vnfs::helpers::OperandPaths::new(path, vroot);
     let mut directories = vec![Directory {
         usage: usage_from_attrs(path, root_attrs, options)?,
         parent: 0,
@@ -287,7 +276,7 @@ fn traverse_pages(
         for entry in listing.entries {
             let position = directories[parent].entries;
             directories[parent].entries += 1;
-            let rendered = print_path(entry.path());
+            let rendered = paths.render(entry.path())?;
             let name = rendered.file_name().map(|n| n.to_string_lossy());
             let excluded = options.excludes.iter().any(|pattern| {
                 pattern.matches(&rendered.to_string_lossy())
@@ -486,6 +475,8 @@ fn print_stats() {
 mod tests {
     use super::*;
     use crate::Deref;
+    use std::path::PathBuf;
+    use vnfs::directory::AttrsOptions;
 
     fn options() -> TraversalOptions {
         TraversalOptions {
@@ -694,7 +685,7 @@ mod tests {
             // filesystem enumeration order itself is deliberately unspecified.
             let fs = Posix::new(dir.path()).unwrap();
             let mut first = None;
-            fs.listdir(
+            fs.walk(
                 "/",
                 WalkOptions::new(fs.limits().walk_options()).with_enter_leave(true),
                 |event| {

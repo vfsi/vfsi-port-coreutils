@@ -141,7 +141,7 @@ pub fn try_open_vf(path: &Path, config: &Config) -> io::Result<Option<LsReadDir>
         let mut ctx = c.borrow_mut();
         let ctx = context_for(&mut ctx, &mount)?;
 
-        let vpath = ctx.backend.map(path, ResolvePath::Follow)?;
+        let vpath = ctx.backend.paths().map(path, ResolvePath::Follow)?;
         let result = ctx
             .backend
             .read_dirs(&[&vpath], attr_mask(config))
@@ -167,32 +167,24 @@ fn ctx_open_many(
     kernel_dirs: &[&Path],
     masks: Attributes,
 ) -> Vec<Option<LsReadDir>> {
-    let mapped: Vec<_> = kernel_dirs
-        .iter()
-        .map(|path| ctx.backend.map(path, ResolvePath::Follow).ok())
-        .collect();
-    let mut out: Vec<Option<LsReadDir>> = std::iter::repeat_with(|| None)
-        .take(kernel_dirs.len())
-        .collect();
-    let refs: Vec<&Path> = mapped.iter().filter_map(Option::as_deref).collect();
-    if refs.is_empty() {
-        return out;
-    }
-    let Ok(listings) = ctx.backend.read_dirs(&refs, masks) else {
-        return out;
+    let mapped = ctx
+        .backend
+        .paths()
+        .map_each(kernel_dirs, ResolvePath::Follow);
+    let Ok(listings) = mapped.dispatch(|paths| ctx.backend.read_dirs(paths, masks)) else {
+        return std::iter::repeat_with(|| None)
+            .take(kernel_dirs.len())
+            .collect();
     };
-    if listings.len() != refs.len() {
-        return out;
-    }
-    let indices = mapped
+    kernel_dirs
         .iter()
-        .enumerate()
-        .filter_map(|(index, path)| path.is_some().then_some(index));
-    for (index, listing) in indices.zip(listings) {
-        let Ok(listing) = listing else { continue };
-        out[index] = Some(kernel_listing(kernel_dirs[index], listing.entries));
-    }
-    out
+        .zip(listings)
+        .map(|(path, listing)| {
+            listing
+                .ok()
+                .map(|listing| kernel_listing(path, listing.entries))
+        })
+        .collect()
 }
 
 /// Group operands by mount and batch each eligible group independently.
@@ -293,11 +285,11 @@ pub(crate) fn try_visit_walk_vf(
         let t0 = std::time::Instant::now();
         let outcome = match &ctx.backend {
             Backend::Dummy { fs, .. } => {
-                visit_ordered(fs, ctx.backend.local_root(), path, config, &mut callback)?
+                visit_ordered(fs, ctx.backend.paths(), path, config, &mut callback)?
             }
             Backend::Nfs { session, .. } => visit_ordered(
                 session.fs(),
-                ctx.backend.local_root(),
+                ctx.backend.paths(),
                 path,
                 config,
                 &mut callback,
@@ -316,15 +308,12 @@ pub(crate) fn try_visit_walk_vf(
 
 fn visit_ordered<F: vnfs::Vfsi>(
     fs: &F,
-    mount: &Path,
+    session: &PathMapper,
     path: &Path,
     config: &Config,
     callback: &mut impl FnMut(WalkEntry) -> uucore::error::UResult<()>,
 ) -> uucore::error::UResult<WalkOutcome> {
     use vnfs::directory::WalkControl;
-    let Ok(session) = PathMapper::new(mount) else {
-        return Ok(WalkOutcome::Fallback);
-    };
     let Ok(root) = session.map(path, ResolvePath::Follow) else {
         return Ok(WalkOutcome::Fallback);
     };
@@ -339,30 +328,16 @@ fn visit_ordered<F: vnfs::Vfsi>(
     let mut output_error = None;
     let result = fs.visit_dirs_ordered(
         &root,
-        fs.limits().walk_options().with_fields(fields),
-        crate::vf_entry_order(config, &session),
+        fs.limits()
+            .walk_options()
+            .with_fields(fields)
+            .with_required_fields(fields),
+        crate::vf_entry_order(config, session),
         descend,
         |listing, _| {
-            let relative = listing
-                .path
-                .strip_prefix(&root)
-                .map_err(|_| io::Error::other("VFSI directory outside walk root"))?;
-            if relative
-                .components()
-                .any(|part| matches!(part, std::path::Component::ParentDir))
-            {
-                return Err(io::Error::other("invalid VFSI directory path"));
-            }
-            let rendered = if relative.as_os_str().is_empty() {
-                path.to_path_buf()
-            } else {
-                path.join(relative)
-            };
+            let rendered = vnfs::helpers::OperandPaths::new(path, &root).render(&listing.path)?;
             if pending.last() != Some(&rendered) {
                 return Err(io::Error::other("unexpected VFSI directory visit order"));
-            }
-            for entry in &listing.entries {
-                entry.attrs().require(fields)?;
             }
             // Remember only the unrendered frontier, in the same DFS order
             // as the SDK. On a listing or budget failure each pending subtree
@@ -662,18 +637,28 @@ mod tests {
         let file = root.path().join("file");
         std::fs::write(&file, b"").unwrap();
         assert!(matches!(
-            visit_ordered(&backend, root.path(), &file, &config, &mut |_| {
-                panic!("a non-directory cannot emit a listing")
-            })
+            visit_ordered(
+                &backend,
+                &PathMapper::new(root.path()).unwrap(),
+                &file,
+                &config,
+                &mut |_| { panic!("a non-directory cannot emit a listing") }
+            )
             .unwrap(),
             WalkOutcome::Fallback
         ));
 
         let mut paths = Vec::new();
-        let outcome = visit_ordered(&backend, root.path(), root.path(), &config, &mut |entry| {
-            paths.push(entry.path);
-            Ok(())
-        })
+        let outcome = visit_ordered(
+            &backend,
+            &PathMapper::new(root.path()).unwrap(),
+            root.path(),
+            &config,
+            &mut |entry| {
+                paths.push(entry.path);
+                Ok(())
+            },
+        )
         .unwrap();
         assert!(matches!(
             outcome,
@@ -681,9 +666,13 @@ mod tests {
         ));
         assert_eq!(paths, [root.path()]);
 
-        let result = visit_ordered(&backend, root.path(), root.path(), &config, &mut |_| {
-            Err(uucore::error::USimpleError::new(1, "test output failure"))
-        });
+        let result = visit_ordered(
+            &backend,
+            &PathMapper::new(root.path()).unwrap(),
+            root.path(),
+            &config,
+            &mut |_| Err(uucore::error::USimpleError::new(1, "test output failure")),
+        );
         assert!(matches!(result, Err(error) if error.to_string() == "test output failure"));
     }
 
@@ -698,10 +687,16 @@ mod tests {
         let config = Config::from(&crate::uu_app().get_matches_from(["ls", "-R"]), None).unwrap();
         let mut paths = Vec::new();
         assert!(matches!(
-            visit_ordered(&backend, root.path(), &alias, &config, &mut |entry| {
-                paths.push(entry.path);
-                Ok(())
-            })
+            visit_ordered(
+                &backend,
+                &PathMapper::new(root.path()).unwrap(),
+                &alias,
+                &config,
+                &mut |entry| {
+                    paths.push(entry.path);
+                    Ok(())
+                }
+            )
             .unwrap(),
             WalkOutcome::Complete
         ));

@@ -39,8 +39,8 @@ Minimal compatible glibc version is same with ubuntu-latest runner. Use `coreuti
 
 ## VFSI port
 
-This development branch uses the sibling `../vnfs` checkout for mount grouping.
-The `port-review46` branch uses the published vnfs 0.0.46 crate.
+The optional dependency uses `vnfs` 0.0.47 from crates.io for mount grouping,
+operand mapping and directory traversal.
 
 This branch adds opt-in mounted-NFS acceleration with the `vnfs` feature and
 `VNFS_IMPL=nfs`. The Rust ports use the high-level vNFS API and retain mount
