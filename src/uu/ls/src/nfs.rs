@@ -134,7 +134,7 @@ pub fn try_open_vf(path: &Path, config: &Config) -> io::Result<Option<LsReadDir>
     if !uucore::vnfs::is_enabled() || !can_read_vf_metadata(config) {
         return Ok(None);
     }
-    let Some(mount) = nfs_mount(path).and_then(uucore::vnfs::mount_root) else {
+    let Some(mount) = uucore::vnfs::nfs_mount_root(path) else {
         return Ok(None);
     };
     CTX.with(|c| {
@@ -208,7 +208,7 @@ pub fn try_open_many_vf(
     }
     let groups = group_mounts(
         dirs.iter().map(|path| nfs_mount(path)),
-        uucore::vnfs::same_mount,
+        NfsMount::same_mount,
     );
     if groups.is_empty() {
         return Ok(None);
@@ -218,7 +218,7 @@ pub fn try_open_many_vf(
         let mut out: Vec<Option<LsReadDir>> =
             std::iter::repeat_with(|| None).take(dirs.len()).collect();
         for (mount, indices) in groups {
-            let Some(mount) = uucore::vnfs::mount_root(mount) else {
+            let Ok(mount) = mount.into_mount_root() else {
                 continue;
             };
             let ctx = context_for(&mut ctx, &mount)?;
@@ -281,7 +281,7 @@ pub(crate) fn try_visit_walk_vf(
     {
         return Ok(WalkOutcome::Fallback);
     }
-    let Some(mount) = nfs_mount(path).and_then(uucore::vnfs::mount_root) else {
+    let Some(mount) = uucore::vnfs::nfs_mount_root(path) else {
         return Ok(WalkOutcome::Fallback);
     };
     CTX.with(|c| {

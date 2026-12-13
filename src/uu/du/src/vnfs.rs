@@ -427,7 +427,7 @@ pub fn try_du(
     if !std::fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_symlink()) {
         return Ok(None);
     }
-    let Some(mount) = uucore::vnfs::nfs_mount(path).and_then(uucore::vnfs::mount_root) else {
+    let Some(mount) = uucore::vnfs::nfs_mount_root(path) else {
         return Ok(None);
     };
     let Ok(resolved) = path.canonicalize() else {

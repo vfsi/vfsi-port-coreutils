@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use uucore::vnfs::{NfsMount as Mount, Session as Backend, mount_root, same_mount};
+use uucore::vnfs::{NfsMount as Mount, Session as Backend};
 
 use vnfs::helpers::{PathMapper, ResolvePath};
 #[cfg(test)]
@@ -171,7 +171,7 @@ fn prepare_server_copy_batch(
     if !server_copy_enabled() || !target.is_dir() {
         return Ok(false);
     }
-    let Some(target_mount) = nfs_mount(target).and_then(mount_root) else {
+    let Some(target_mount) = nfs_mount(target).and_then(|m| m.into_mount_root().ok()) else {
         return Ok(false);
     };
     if !all_sources_independent() {
@@ -194,7 +194,7 @@ fn prepare_server_copy_batch(
         let Some(source_mount) = nfs_mount(source) else {
             return Ok(false);
         };
-        if !same_mount(&source_mount, &target_mount) || !readable_regular_file(source) {
+        if !source_mount.same_mount(&target_mount) || !readable_regular_file(source) {
             return Ok(false);
         }
         let Some(name) = source.file_name() else {
@@ -281,27 +281,21 @@ pub fn prepare_batch(
     let mut seen = HashSet::new();
     let mut selected = Vec::new();
     let mut parents = HashMap::new();
-    let mut selected_mount = None;
+    let mut selected_mount: Option<Mount> = None;
     for source in sources {
-        if !seen.insert(source.clone()) {
+        if !seen.insert(source) {
             continue;
         }
-        let Some(parent) = source
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .or(Some(Path::new(".")))
-        else {
-            continue;
-        };
+        let parent = stream_parent(source);
         let mount = parents
-            .entry(parent.to_path_buf())
+            .entry(parent)
             .or_insert_with(|| uucore::vnfs::nfs_mount(parent));
         let Some(mount) = mount.as_ref() else {
             continue;
         };
         if selected_mount
             .as_ref()
-            .is_some_and(|chosen| !same_mount(chosen, mount))
+            .is_some_and(|chosen| !chosen.same_mount(mount))
         {
             continue;
         }
@@ -323,7 +317,9 @@ pub fn prepare_batch(
     {
         return Ok(());
     }
-    let Some(mount) = mount_root(selected_mount.expect("selected VFSI sources have a mount"))
+    let Ok(mount) = selected_mount
+        .expect("selected VFSI sources have a mount")
+        .into_mount_root()
     else {
         return Ok(());
     };
@@ -513,7 +509,7 @@ pub fn try_copy(source: &Path, dest: &Path, source_size: u64) -> io::Result<Opti
     let Some(source_mount) = nfs_mount(source) else {
         return Ok(None);
     };
-    let Some(source_mount) = mount_root(source_mount) else {
+    let Ok(source_mount) = source_mount.into_mount_root() else {
         return Ok(None);
     };
     CTX.with(|slot| {
@@ -573,7 +569,9 @@ pub fn try_round_robin(
     let entries = stream_entries(sources, target, options)?;
     // Admission requires one identical parent and rejects source symlinks.
     // Resolve that directory once instead of rediscovering it for every file.
-    let mount = mount_root(nfs_mount(stream_parent(&sources[0]))?)?;
+    let mount = nfs_mount(stream_parent(&sources[0]))?
+        .into_mount_root()
+        .ok()?;
     let backend = Backend::open(&mount).ok()?;
     let paths = stream_source_paths(&backend, sources)?;
     copy_stream_entries(&backend, &paths, &entries, budget)
