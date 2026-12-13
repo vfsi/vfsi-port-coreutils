@@ -40,10 +40,7 @@ use vnfs::posix::Posix;
 
 use crate::{Deref, StatPrintInfo, TraversalOptions, Usage};
 
-/// Whether `VNFS_IMPL` selects a vectorized backend.
-pub fn is_enabled() -> bool {
-    matches!(std::env::var("VNFS_IMPL").as_deref(), Ok("dummy" | "nfs"))
-}
+pub use uucore::vnfs::is_enabled;
 
 /// Whether this traversal can reproduce `du` semantics for these options.
 ///

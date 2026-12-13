@@ -17,14 +17,6 @@ const MAX_BATCH_FILES: usize = 4096;
 // Whole-file prefetch retains the complete payload until cp reaches each operand.
 const MAX_PREFETCH_FILE_BYTES: usize = 1024 * 1024;
 
-fn impl_choice() -> Option<&'static str> {
-    match std::env::var("VNFS_IMPL").as_deref() {
-        Ok("dummy") => Some("dummy"),
-        Ok("nfs") => Some("nfs"),
-        _ => None,
-    }
-}
-
 fn existing_ancestor(path: &Path) -> &Path {
     let mut candidate = path;
     while !candidate.exists() {
@@ -260,7 +252,7 @@ pub fn prepare_batch(
 ) -> io::Result<()> {
     const DEFAULT_BATCH_BYTES: u64 = 64 * 1024 * 1024;
 
-    if impl_choice().is_none() || !(2..=MAX_BATCH_FILES).contains(&sources.len()) {
+    if !uucore::vnfs::is_enabled() || !(2..=MAX_BATCH_FILES).contains(&sources.len()) {
         return Ok(());
     }
     // An earlier overwrite can modify a later source through a hard link.
@@ -487,7 +479,7 @@ fn copy_to_destination(backend: &Backend, source: &Path, dest: &Path) -> io::Res
 /// Returns `None` when the normal kernel path should be used, otherwise the
 /// VFSI method name used for `--debug` output.
 pub fn try_copy(source: &Path, dest: &Path, source_size: u64) -> io::Result<Option<&'static str>> {
-    if impl_choice().is_none() {
+    if !uucore::vnfs::is_enabled() {
         return Ok(None);
     }
     let prefetched = CTX.with(|slot| {
@@ -575,7 +567,7 @@ pub fn try_round_robin(
         .parse::<usize>()
         .ok()
         .and_then(std::num::NonZeroUsize::new)?;
-    if impl_choice().is_none() || !plain_stream_options(options) || sources.len() < 2 {
+    if !uucore::vnfs::is_enabled() || !plain_stream_options(options) || sources.len() < 2 {
         return None;
     }
     let entries = stream_entries(sources, target, options)?;
