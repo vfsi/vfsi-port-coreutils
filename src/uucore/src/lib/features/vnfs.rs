@@ -124,11 +124,11 @@ impl Session {
             .with_follow_final_symlink(false);
         match self {
             Self::Dummy { fs, .. } => fs
-                .getattrs_all(paths, options)
+                .attrs_batch(paths, options)
                 .map_err(vnfs::error::IndexedError::into_cause),
             Self::Nfs { session, .. } => session
                 .fs()
-                .getattrs_all(paths, options)
+                .attrs_batch(paths, options)
                 .map_err(vnfs::error::IndexedError::into_cause),
         }
     }

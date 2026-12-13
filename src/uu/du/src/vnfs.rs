@@ -209,7 +209,7 @@ fn traverse<F: Vfsi>(
         counted,
         |visitor| {
             backend
-                .listdirs_all(
+                .visit_dir_pages(
                     &[vroot],
                     backend
                         .limits()
