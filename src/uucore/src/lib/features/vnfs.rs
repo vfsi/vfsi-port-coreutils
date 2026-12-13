@@ -49,21 +49,9 @@ pub fn nfs_mount(path: &Path) -> Option<NfsMount> {
     Nfs::discover_mount(directory).ok()
 }
 
-/// Compare namespace grouping keys, not session reuse or authorization state.
-pub fn same_mount(a: &NfsMount, b: &NfsMount) -> bool {
-    a.host() == b.host() && a.export_root() == b.export_root() && a.mount_point() == b.mount_point()
-}
-
-/// Resolve one selected group's root once, retaining the complete discovery
-/// snapshot for connection validation and later session reuse. Discovering
-/// the root also rejects a direct backend when the kernel has a nested mount
-/// anywhere below that root.
-pub fn mount_root(mount: NfsMount) -> Option<NfsMount> {
-    if mount.local_path() == mount.mount_point() {
-        return Some(mount);
-    }
-    let root = Nfs::discover_mount(mount.mount_point()).ok()?;
-    same_mount(&mount, &root).then_some(root)
+/// Discover the whole mount for utilities operating on one operand.
+pub fn nfs_mount_root(path: &Path) -> Option<NfsMount> {
+    nfs_mount(path)?.into_mount_root().ok()
 }
 
 /// One command's mounted namespace and backend. Output paths remain kernel
