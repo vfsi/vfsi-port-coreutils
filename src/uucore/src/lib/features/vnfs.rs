@@ -106,13 +106,10 @@ impl Session {
     }
     pub fn map_many(&self, paths: &[PathBuf], policy: ResolvePath) -> VfResult<Vec<PathBuf>> {
         match self {
-            Self::Dummy { paths: mapper, .. } => mapper
-                .map_many(paths, policy)
-                .map_err(vnfs::error::IndexedError::into_cause),
-            Self::Nfs { session, .. } => session
-                .map_many(paths, policy)
-                .map_err(vnfs::error::IndexedError::into_cause),
+            Self::Dummy { paths: mapper, .. } => mapper.map_many(paths, policy),
+            Self::Nfs { session, .. } => session.map_many(paths, policy),
         }
+        .map_err(vnfs::error::IndexedError::into_cause)
     }
     pub fn attrs_nofollow(
         &self,
@@ -123,14 +120,10 @@ impl Session {
             .with_fields(fields)
             .with_follow_final_symlink(false);
         match self {
-            Self::Dummy { fs, .. } => fs
-                .attrs_batch(paths, options)
-                .map_err(vnfs::error::IndexedError::into_cause),
-            Self::Nfs { session, .. } => session
-                .fs()
-                .attrs_batch(paths, options)
-                .map_err(vnfs::error::IndexedError::into_cause),
+            Self::Dummy { fs, .. } => fs.attrs_batch(paths, options),
+            Self::Nfs { session, .. } => session.fs().attrs_batch(paths, options),
         }
+        .map_err(vnfs::error::IndexedError::into_cause)
     }
     pub fn read_dirs(
         &self,
@@ -138,51 +131,24 @@ impl Session {
         fields: Attributes,
     ) -> vnfs::VecResult<DirectoryListing> {
         let options = ListDirOptions::new().with_fields(fields);
-        let mut listings: Vec<_> = dirs
-            .iter()
-            .map(|path| DirectoryListing {
-                path: path.to_path_buf(),
-                entries: Vec::new(),
-            })
-            .collect();
-        let mut collect = |index: usize, page: DirectoryListing| {
-            let listing = listings.get_mut(index).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "invalid directory root index",
-                )
-            })?;
-            if page.path != listing.path {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "invalid shallow directory path",
-                ));
-            }
-            for entry in &page.entries {
-                entry.attrs().require(fields - Attributes::NAMED_ATTR)?;
-            }
-            listing.entries.extend(page.entries);
-            Ok(std::ops::ControlFlow::Continue(()))
-        };
-        let completion = match self {
-            Self::Dummy { fs, .. } => fs.vlistdirs(dirs, options, &mut collect),
-            Self::Nfs { session, .. } => session.fs().vlistdirs(dirs, options, &mut collect),
+        let mut listings = match self {
+            Self::Dummy { fs, .. } => fs.read_dirs_each(dirs, options),
+            Self::Nfs { session, .. } => session.fs().read_dirs_each(dirs, options),
         }?;
-        if completion.len() != dirs.len() {
-            return Err(std::io::Error::other("invalid directory outcome count"));
+        // Missing metadata affects only its own root. Named attributes
+        // are optional even when requested.
+        let required = fields - Attributes::NAMED_ATTR;
+        for slot in &mut listings {
+            let Ok(listing) = slot else { continue };
+            if let Err(error) = listing
+                .entries
+                .iter()
+                .try_for_each(|e| e.attrs().require(required).map(|_| ()))
+            {
+                *slot = Err(vnfs::error::OpError::failed(error, None));
+            }
         }
-        Ok(completion
-            .into_iter()
-            .zip(listings)
-            .map(|(outcome, listing)| match outcome {
-                Ok(vnfs::directory::TraversalCompletion::Complete) => Ok(listing),
-                Ok(_) => Err(vnfs::error::OpError::failed(
-                    std::io::Error::other("incomplete shallow directory collection"),
-                    None,
-                )),
-                Err(error) => Err(error),
-            })
-            .collect())
+        Ok(listings)
     }
 
     pub fn read_files(&self, paths: &[PathBuf], limit: usize) -> VfResult<Vec<Vec<u8>>> {
@@ -190,14 +156,10 @@ impl Session {
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
         let options = ReadOptions::new().with_max_total_bytes(limit);
         match self {
-            Self::Dummy { fs, .. } => fs
-                .read_files_with_options(paths, options)
-                .map_err(vnfs::error::IndexedError::into_cause),
-            Self::Nfs { session, .. } => session
-                .fs()
-                .read_files_with_options(paths, options)
-                .map_err(vnfs::error::IndexedError::into_cause),
+            Self::Dummy { fs, .. } => fs.read_files_with_options(paths, options),
+            Self::Nfs { session, .. } => session.fs().read_files_with_options(paths, options),
         }
+        .map_err(vnfs::error::IndexedError::into_cause)
     }
     pub fn copy_to_writer(&self, path: &Path, writer: &mut impl std::io::Write) -> VfResult<u64> {
         match self {
@@ -217,13 +179,12 @@ impl Session {
         options: vnfs::helpers::WriterCopyOptions,
     ) -> VfResult<Vec<u64>> {
         match self {
-            Self::Dummy { fs, .. } => vnfs::helpers::copy_to_writers(fs, paths, writers, options)
-                .map_err(vnfs::error::IndexedError::into_cause),
+            Self::Dummy { fs, .. } => vnfs::helpers::copy_to_writers(fs, paths, writers, options),
             Self::Nfs { session, .. } => {
                 vnfs::helpers::copy_to_writers(session.fs(), paths, writers, options)
-                    .map_err(vnfs::error::IndexedError::into_cause)
             }
         }
+        .map_err(vnfs::error::IndexedError::into_cause)
     }
     /// None means server COPY was not submitted and another method may be used.
     /// An outer rejection means no COPY input was dispatched. Inner failures
