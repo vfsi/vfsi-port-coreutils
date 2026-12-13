@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{Config, Dereference, Sort};
 use crate::meta::{LsDirEntry, LsReadDir};
-use uucore::vnfs::NfsMount;
 use uucore::vnfs::Session as Backend;
+use uucore::vnfs::{NfsMount, nfs_mount};
 
 use vnfs::directory::{Attributes, DirEntry};
 use vnfs::files::VfsiExt;
@@ -92,13 +92,40 @@ thread_local! {
     static CTX: RefCell<Option<VfContext>> = const { RefCell::new(None) };
 }
 
-fn nfs_mountpoint(path: &Path) -> Option<NfsMount> {
-    uucore::vnfs::nfs_mount(path)
+fn context_for<'a>(
+    slot: &'a mut Option<VfContext>,
+    mount: &NfsMount,
+) -> io::Result<&'a mut VfContext> {
+    if slot.as_ref().is_none_or(|ctx| !ctx.backend.matches(mount)) {
+        let start = std::time::Instant::now();
+        let backend = Backend::open(mount)?;
+        *slot = Some(VfContext { backend });
+        if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
+            eprintln!(
+                "[profile] connect_ms={:.1}",
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+    }
+    Ok(slot.as_mut().expect("connected above"))
 }
 
-fn make_ctx(mount: NfsMount) -> io::Result<VfContext> {
-    let backend = Backend::open(&mount)?;
-    Ok(VfContext { backend })
+fn kernel_listing(path: &Path, entries: Vec<DirEntry>) -> LsReadDir {
+    let entries = entries
+        .into_iter()
+        .map(|entry| {
+            let name = entry
+                .file_name()
+                .expect("validated directory entry")
+                .to_owned();
+            LsDirEntry::Vf {
+                path: path.join(&name),
+                name,
+                entry,
+            }
+        })
+        .collect();
+    LsReadDir::from_vf(entries)
 }
 
 /// Open `path` for listing through the vectorized backend when applicable.
@@ -107,22 +134,12 @@ pub fn try_open_vf(path: &Path, config: &Config) -> io::Result<Option<LsReadDir>
     if !uucore::vnfs::is_enabled() || !can_read_vf_metadata(config) {
         return Ok(None);
     }
-    let Some(mount) = nfs_mountpoint(path).and_then(uucore::vnfs::mount_root) else {
+    let Some(mount) = nfs_mount(path).and_then(uucore::vnfs::mount_root) else {
         return Ok(None);
     };
     CTX.with(|c| {
         let mut ctx = c.borrow_mut();
-        if ctx.as_ref().is_none_or(|ctx| !ctx.backend.matches(&mount)) {
-            let t0 = std::time::Instant::now();
-            *ctx = Some(make_ctx(mount)?);
-            if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
-                eprintln!(
-                    "[profile] connect_ms={:.1}",
-                    t0.elapsed().as_secs_f64() * 1000.0
-                );
-            }
-        }
-        let ctx = ctx.as_mut().unwrap();
+        let ctx = context_for(&mut ctx, &mount)?;
 
         let vpath = ctx.backend.map(path, ResolvePath::Follow)?;
         let result = ctx
@@ -139,19 +156,7 @@ pub fn try_open_vf(path: &Path, config: &Config) -> io::Result<Option<LsReadDir>
             Err(error) => return Err(error),
         };
 
-        let mut out = Vec::with_capacity(listing.entries.len());
-        for entry in listing.entries {
-            let name = entry
-                .file_name()
-                .map(std::ffi::OsStr::to_os_string)
-                .unwrap_or_default();
-            out.push(LsDirEntry::Vf {
-                path: path.join(&name),
-                name,
-                entry,
-            });
-        }
-        Ok(Some(LsReadDir::from_vf(out)))
+        Ok(Some(kernel_listing(path, listing.entries)))
     })
 }
 
@@ -185,19 +190,7 @@ fn ctx_open_many(
         .filter_map(|(index, path)| path.is_some().then_some(index));
     for (index, listing) in indices.zip(listings) {
         let Ok(listing) = listing else { continue };
-        let mut list = Vec::with_capacity(listing.entries.len());
-        for entry in listing.entries {
-            let name = entry
-                .file_name()
-                .map(std::ffi::OsStr::to_os_string)
-                .unwrap_or_default();
-            list.push(LsDirEntry::Vf {
-                path: kernel_dirs[index].join(&name),
-                name,
-                entry,
-            });
-        }
-        out[index] = Some(LsReadDir::from_vf(list));
+        out[index] = Some(kernel_listing(kernel_dirs[index], listing.entries));
     }
     out
 }
@@ -214,7 +207,7 @@ pub fn try_open_many_vf(
         return Ok(None);
     }
     let groups = group_mounts(
-        dirs.iter().map(|path| nfs_mountpoint(path)),
+        dirs.iter().map(|path| nfs_mount(path)),
         uucore::vnfs::same_mount,
     );
     if groups.is_empty() {
@@ -228,11 +221,9 @@ pub fn try_open_many_vf(
             let Some(mount) = uucore::vnfs::mount_root(mount) else {
                 continue;
             };
-            if ctx.as_ref().is_none_or(|ctx| !ctx.backend.matches(&mount)) {
-                *ctx = Some(make_ctx(mount)?);
-            }
+            let ctx = context_for(&mut ctx, &mount)?;
             let grouped: Vec<&Path> = indices.iter().map(|&i| dirs[i]).collect();
-            let listings = ctx_open_many(ctx.as_mut().unwrap(), &grouped, attr_mask(config));
+            let listings = ctx_open_many(ctx, &grouped, attr_mask(config));
             for (index, listing) in indices.into_iter().zip(listings) {
                 out[index] = listing;
             }
@@ -290,25 +281,14 @@ pub(crate) fn try_visit_walk_vf(
     {
         return Ok(WalkOutcome::Fallback);
     }
-    let Some(mount) = nfs_mountpoint(path).and_then(uucore::vnfs::mount_root) else {
+    let Some(mount) = nfs_mount(path).and_then(uucore::vnfs::mount_root) else {
         return Ok(WalkOutcome::Fallback);
     };
     CTX.with(|c| {
         let mut ctx = c.borrow_mut();
-        if ctx.as_ref().is_none_or(|ctx| !ctx.backend.matches(&mount)) {
-            let t0 = std::time::Instant::now();
-            let Ok(connected) = make_ctx(mount) else {
-                return Ok(WalkOutcome::Fallback);
-            };
-            *ctx = Some(connected);
-            if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
-                eprintln!(
-                    "[profile] connect_ms={:.1}",
-                    t0.elapsed().as_secs_f64() * 1000.0
-                );
-            }
-        }
-        let ctx = ctx.as_mut().unwrap();
+        let Ok(ctx) = context_for(&mut ctx, &mount) else {
+            return Ok(WalkOutcome::Fallback);
+        };
 
         let t0 = std::time::Instant::now();
         let outcome = match &ctx.backend {
