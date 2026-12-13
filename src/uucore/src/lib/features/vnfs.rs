@@ -17,6 +17,24 @@ use vnfs::posix::Posix;
 
 pub use vnfs::nfs::mount::NfsMount;
 
+enum Implementation {
+    Dummy,
+    Nfs,
+}
+
+fn selected() -> Option<Implementation> {
+    match std::env::var("VNFS_IMPL").as_deref() {
+        Ok("dummy") => Some(Implementation::Dummy),
+        Ok("nfs") => Some(Implementation::Nfs),
+        _ => None,
+    }
+}
+
+/// Only explicitly selected backends should trigger mount discovery.
+pub fn is_enabled() -> bool {
+    selected().is_some()
+}
+
 /// Find the longest NFS mount (if any) that contains `path`.
 ///
 /// The path is canonicalized first so that relative operands and symlinked
@@ -63,19 +81,19 @@ pub enum Session {
 
 impl Session {
     pub fn open(root: &NfsMount) -> std::io::Result<Self> {
-        match std::env::var("VNFS_IMPL").as_deref() {
-            Ok("dummy") => Ok(Self::Dummy {
+        match selected() {
+            Some(Implementation::Dummy) => Ok(Self::Dummy {
                 fs: Posix::new(root.local_path())?,
                 paths: PathMapper::new(root.local_path())?,
             }),
-            Ok("nfs") => {
+            Some(Implementation::Nfs) => {
                 let session = NfsMountSession::from_discovered(root.clone())?;
                 Ok(Self::Nfs {
                     session: Box::new(session),
                     copy_capabilities: std::cell::OnceCell::new(),
                 })
             }
-            _ => Err(std::io::Error::new(
+            None => Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "VNFS_IMPL disabled",
             )),

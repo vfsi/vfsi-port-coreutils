@@ -28,17 +28,6 @@ pub(crate) struct WalkEntry {
     pub entries: Vec<DirEntry>,
 }
 
-/// Runtime backend selection. `VNFS_IMPL=off` (or unset) uses `std::fs`;
-/// `dummy` uses the mounted kernel tree; `nfs` talks to the NFS
-/// server directly with compound batching.
-fn impl_choice() -> Option<&'static str> {
-    match std::env::var("VNFS_IMPL").as_deref() {
-        Ok("dummy") => Some("dummy"),
-        Ok("nfs") => Some("nfs"),
-        _ => None,
-    }
-}
-
 fn can_read_vf_metadata(config: &Config) -> bool {
     use crate::display::Format;
     use uucore::fsext::MetadataTimeField;
@@ -115,7 +104,7 @@ fn make_ctx(mount: NfsMount) -> io::Result<VfContext> {
 /// Open `path` for listing through the vectorized backend when applicable.
 /// Returns `Ok(None)` when the path is not NFS-mounted or the backend is off.
 pub fn try_open_vf(path: &Path, config: &Config) -> io::Result<Option<LsReadDir>> {
-    if impl_choice().is_none() || !can_read_vf_metadata(config) {
+    if !uucore::vnfs::is_enabled() || !can_read_vf_metadata(config) {
         return Ok(None);
     }
     let Some(mount) = nfs_mountpoint(path).and_then(uucore::vnfs::mount_root) else {
@@ -221,7 +210,7 @@ pub fn try_open_many_vf(
     dirs: &[&Path],
     config: &Config,
 ) -> io::Result<Option<Vec<Option<LsReadDir>>>> {
-    if impl_choice().is_none() || dirs.len() < 2 || !can_read_vf_metadata(config) {
+    if !uucore::vnfs::is_enabled() || dirs.len() < 2 || !can_read_vf_metadata(config) {
         return Ok(None);
     }
     let groups = group_mounts(
@@ -295,7 +284,10 @@ pub(crate) fn try_visit_walk_vf(
     config: &Config,
     mut callback: impl FnMut(WalkEntry) -> uucore::error::UResult<()>,
 ) -> uucore::error::UResult<WalkOutcome> {
-    if impl_choice().is_none() || !can_read_vf_metadata(config) || !supports_ordered_walk(config) {
+    if !uucore::vnfs::is_enabled()
+        || !can_read_vf_metadata(config)
+        || !supports_ordered_walk(config)
+    {
         return Ok(WalkOutcome::Fallback);
     }
     let Some(mount) = nfs_mountpoint(path).and_then(uucore::vnfs::mount_root) else {
