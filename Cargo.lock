@@ -1937,6 +1937,8 @@ dependencies = [
 [[package]]
 name = "nfsv41-sys"
 version = "0.1.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c407beadc1216a5f9ea2245f7bcd3cc790b47d56be2f10d31a0ef82fab38e35"
 dependencies = [
  "bindgen 0.73.2",
  "cc",
@@ -4644,7 +4646,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vfsi-core"
-version = "0.5.7"
+version = "0.5.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f81b28fe7513b319f2ec9add9d4a2634825f0061d8ad7e56764f3848b5a484f7"
 dependencies = [
  "bitfields",
  "bitflags",
@@ -4653,7 +4657,9 @@ dependencies = [
 
 [[package]]
 name = "vfsi-local"
-version = "0.5.7"
+version = "0.5.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c830c9fff3c66651e45b2527c351a053f4214fea76a685d48f2be60a655b7b4b"
 dependencies = [
  "libc",
  "vfsi-core",
@@ -4662,7 +4668,9 @@ dependencies = [
 
 [[package]]
 name = "vfsi-nfs"
-version = "0.5.7"
+version = "0.5.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea1c73a64dafbe7a3520a76b5d904cf41ba7e7634f94860b5d377aab255df49a"
 dependencies = [
  "bitfields",
  "libc",
@@ -4674,7 +4682,9 @@ dependencies = [
 
 [[package]]
 name = "vfsi-posix"
-version = "0.5.7"
+version = "0.5.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb7e5479b4f089406c2a5b3259581f7923ebaf7f85557329e784181ada1a8ecd"
 dependencies = [
  "vfsi-core",
  "vfsi-local",
@@ -4683,7 +4693,9 @@ dependencies = [
 
 [[package]]
 name = "vfsi-sync"
-version = "0.5.7"
+version = "0.5.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "280fcb50e85156781d7327695f2e18b687c79b27a9eb6efd17f4043e0af19af8"
 dependencies = [
  "libc",
  "vfsi-core",
@@ -4691,7 +4703,9 @@ dependencies = [
 
 [[package]]
 name = "vnfs"
-version = "0.0.46"
+version = "0.0.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ea7e350e765b8f9c451d852fb62a79236c438d00c73d67a4de9a9c280c09859"
 dependencies = [
  "bitfields",
  "libc",

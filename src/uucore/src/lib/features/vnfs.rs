@@ -11,7 +11,6 @@ use vnfs::Result as VfResult;
 use vnfs::directory::{Attributes, DirectoryListing, ListDirOptions};
 use vnfs::files::{Capabilities, CopyOptions, ReadOptions, StreamOptions, Vfsi, VfsiExt};
 use vnfs::helpers::{PathMapper, ResolvePath};
-use vnfs::nfs::Nfs;
 use vnfs::nfs::mount::NfsMountSession;
 use vnfs::posix::Posix;
 
@@ -40,13 +39,9 @@ pub fn is_enabled() -> bool {
 /// The path is canonicalized first so that relative operands and symlinked
 /// directories resolve to the same mount a kernel traversal would see.
 pub fn nfs_mount(path: &Path) -> Option<NfsMount> {
-    let resolved = path.canonicalize().ok()?;
-    let directory = if resolved.is_dir() {
-        resolved.as_path()
-    } else {
-        resolved.parent()?
-    };
-    Nfs::discover_mount(directory).ok()
+    NfsMount::discover_operand(path, ResolvePath::Follow)
+        .ok()
+        .map(|(mount, _)| mount)
 }
 
 /// Discover the whole mount for utilities operating on one operand.
@@ -75,7 +70,7 @@ impl Session {
                 paths: PathMapper::new(root.local_path())?,
             }),
             Some(Implementation::Nfs) => {
-                let session = NfsMountSession::from_discovered(root.clone())?;
+                let session = root.connect_session()?;
                 Ok(Self::Nfs {
                     session: Box::new(session),
                     copy_capabilities: std::cell::OnceCell::new(),
@@ -97,64 +92,38 @@ impl Session {
         }
     }
 
-    pub fn local_root(&self) -> &Path {
+    pub fn paths(&self) -> &PathMapper {
         match self {
-            Self::Dummy { paths, .. } => paths.local_root(),
-            Self::Nfs { session, .. } => session.local_root(),
+            Self::Dummy { paths, .. } => paths,
+            Self::Nfs { session, .. } => session.paths(),
         }
     }
 
-    pub fn map(&self, path: &Path, policy: ResolvePath) -> VfResult<PathBuf> {
-        match self {
-            Self::Dummy { paths, .. } => paths.map(path, policy),
-            Self::Nfs { session, .. } => session.map(path, policy),
-        }
-    }
-    pub fn map_many(&self, paths: &[PathBuf], policy: ResolvePath) -> VfResult<Vec<PathBuf>> {
-        match self {
-            Self::Dummy { paths: mapper, .. } => mapper.map_many(paths, policy),
-            Self::Nfs { session, .. } => session.map_many(paths, policy),
-        }
-        .map_err(vnfs::error::IndexedError::into_cause)
-    }
     pub fn attrs_nofollow(
         &self,
         paths: &[PathBuf],
         fields: Attributes,
     ) -> VfResult<Vec<vnfs::directory::Attrs>> {
-        let options = vnfs::directory::AttrsOptions::new()
-            .with_fields(fields)
-            .with_follow_final_symlink(false);
+        let options = vnfs::directory::AttrsOptions::nofollow(fields).with_required_fields(fields);
         match self {
             Self::Dummy { fs, .. } => fs.attrs_batch(paths, options),
             Self::Nfs { session, .. } => session.fs().attrs_batch(paths, options),
         }
         .map_err(vnfs::error::IndexedError::into_cause)
     }
-    pub fn read_dirs(
+    pub fn read_dirs<P: AsRef<Path>>(
         &self,
-        dirs: &[&Path],
+        dirs: &[P],
         fields: Attributes,
     ) -> vnfs::VecResult<DirectoryListing> {
-        let options = ListDirOptions::new().with_fields(fields);
-        let mut listings = match self {
+        // Named attributes are optional even when requested.
+        let options = ListDirOptions::new()
+            .with_fields(fields)
+            .with_required_fields(fields - Attributes::NAMED_ATTR);
+        match self {
             Self::Dummy { fs, .. } => fs.read_dirs_each(dirs, options),
             Self::Nfs { session, .. } => session.fs().read_dirs_each(dirs, options),
-        }?;
-        // Missing metadata affects only its own root. Named attributes
-        // are optional even when requested.
-        let required = fields - Attributes::NAMED_ATTR;
-        for slot in &mut listings {
-            let Ok(listing) = slot else { continue };
-            if let Err(error) = listing
-                .entries
-                .iter()
-                .try_for_each(|e| e.attrs().require(required).map(|_| ()))
-            {
-                *slot = Err(vnfs::error::OpError::failed(error, None));
-            }
         }
-        Ok(listings)
     }
 
     pub fn read_files(&self, paths: &[PathBuf], limit: usize) -> VfResult<Vec<Vec<u8>>> {
@@ -254,16 +223,21 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert_eq!(duplicate.len(), 1);
         assert_eq!(first[0].path(), duplicate[0].path());
-        assert!(backend.read_dirs(&[], Attributes::MODE).unwrap().is_empty());
+        assert!(
+            backend
+                .read_dirs::<&Path>(&[], Attributes::MODE)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
     #[ignore = "requires VFSI_TEST_MOUNT pointing at a writable NFS fixture"]
     fn copy_capabilities_are_lazy_and_cached_after_a_successful_query() {
         let root = std::env::var("VFSI_TEST_MOUNT").expect("required NFS fixture");
-        let mount = Nfs::discover_mount(&root).unwrap();
+        let mount = NfsMount::discover(&root).unwrap();
         let backend = Session::Nfs {
-            session: Box::new(NfsMountSession::from_discovered(mount).unwrap()),
+            session: Box::new(mount.connect_session().unwrap()),
             copy_capabilities: std::cell::OnceCell::new(),
         };
         let Session::Nfs {

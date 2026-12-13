@@ -365,19 +365,15 @@ fn prefetch_regular_files(
     use vnfs::directory::Attributes;
     // No-follow metadata admits only real regular files. Symlinks retain cp's
     // ordinary follow policy and are handled by its existing singular path.
-    let paths = backend.map_many(sources, ResolvePath::NoFollow)?;
+    let paths = backend
+        .paths()
+        .map_many(sources, ResolvePath::NoFollow)
+        .map_err(vnfs::error::IndexedError::into_cause)?;
     let attrs = backend.attrs_nofollow(&paths, Attributes::MODE | Attributes::SIZE)?;
-    if attrs.len() != paths.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "cp: invalid attribute count",
-        ));
-    }
     let mut remaining = budget;
     let mut selected = Vec::new();
     let mut operands = Vec::new();
     for ((source, path), attrs) in sources.iter().zip(paths).zip(attrs) {
-        attrs.require(Attributes::MODE | Attributes::SIZE)?;
         if !attrs.is_file() {
             continue;
         }
@@ -537,7 +533,7 @@ pub fn try_copy(source: &Path, dest: &Path, source_size: u64) -> io::Result<Opti
             }
             let _ = std::fs::remove_file(prepared.temp);
         }
-        let Ok(source_path) = ctx.backend.map(source, ResolvePath::Follow) else {
+        let Ok(source_path) = ctx.backend.paths().map(source, ResolvePath::Follow) else {
             return Ok(None);
         };
         if copy_to_destination(&ctx.backend, &source_path, dest)? {
@@ -583,7 +579,7 @@ fn stream_source_paths(backend: &Backend, sources: &[PathBuf]) -> Option<Vec<Pat
     if !sources.iter().all(|source| readable_regular_file(source)) {
         return None;
     }
-    backend.map_many(sources, ResolvePath::Follow).ok()
+    backend.paths().map_many(sources, ResolvePath::Follow).ok()
 }
 
 fn plain_stream_options(options: &super::Options) -> bool {
