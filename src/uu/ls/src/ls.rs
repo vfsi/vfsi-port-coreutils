@@ -939,7 +939,8 @@ impl<'a> PathData<'a> {
         let ft = OnceCell::new();
         let security_context = OnceCell::new();
         if !must_dereference {
-            let _ = md.set(Some(LsMeta::Vf(entry.attrs().clone())));
+            let (_, attrs) = entry.into_parts();
+            let _ = md.set(Some(LsMeta::Vf(attrs)));
             let _ = ft.set(Some(CachedFileType {
                 display: LsFileType::from_vf_type(ftype),
                 native: None,

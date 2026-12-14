@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use vnfs::Result as VfResult;
-use vnfs::directory::{Attributes, DirectoryListing, ListDirOptions};
+use vnfs::directory::{Attributes, DirEntry, DirectoryListing, ListDirOptions};
 use vnfs::files::{Capabilities, CopyOptions, ReadOptions, StreamOptions, Vfsi, VfsiExt};
 use vnfs::helpers::{PathMapper, ResolvePath};
 use vnfs::nfs::mount::NfsMountSession;
@@ -111,15 +111,28 @@ impl Session {
         }
         .map_err(vnfs::error::IndexedError::into_cause)
     }
+
+    fn listing_options(fields: Attributes) -> ListDirOptions {
+        // Named attributes are optional even when requested.
+        ListDirOptions::new()
+            .with_fields(fields)
+            .with_required_fields(fields - Attributes::NAMED_ATTR)
+    }
+
+    pub fn read_dir(&self, path: &Path, fields: Attributes) -> VfResult<Vec<DirEntry>> {
+        let options = Self::listing_options(fields);
+        match self {
+            Self::Dummy { fs, .. } => fs.read_dir_with_options(path, options),
+            Self::Nfs { session, .. } => session.fs().read_dir_with_options(path, options),
+        }
+    }
+
     pub fn read_dirs<P: AsRef<Path>>(
         &self,
         dirs: &[P],
         fields: Attributes,
     ) -> vnfs::VecResult<DirectoryListing> {
-        // Named attributes are optional even when requested.
-        let options = ListDirOptions::new()
-            .with_fields(fields)
-            .with_required_fields(fields - Attributes::NAMED_ATTR);
+        let options = Self::listing_options(fields);
         match self {
             Self::Dummy { fs, .. } => fs.read_dirs_each(dirs, options),
             Self::Nfs { session, .. } => session.fs().read_dirs_each(dirs, options),
@@ -209,6 +222,16 @@ mod tests {
             Path::new("/full"),
         ];
         let listings = backend.read_dirs(&dirs, Attributes::MODE).unwrap();
+        let single = backend.read_dir(dirs[0], Attributes::MODE).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].path(), Path::new("/full/file"));
+        assert_eq!(
+            backend
+                .read_dir(dirs[1], Attributes::MODE)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
         assert_eq!(listings.len(), dirs.len());
         for index in [0, 2, 3] {
             assert_eq!(listings[index].as_ref().unwrap().path, dirs[index]);

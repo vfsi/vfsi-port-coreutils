@@ -142,21 +142,13 @@ pub fn try_open_vf(path: &Path, config: &Config) -> io::Result<Option<LsReadDir>
         let ctx = context_for(&mut ctx, &mount)?;
 
         let vpath = ctx.backend.paths().map(path, ResolvePath::Follow)?;
-        let result = ctx
-            .backend
-            .read_dirs(&[&vpath], attr_mask(config))
-            .and_then(|mut rows| {
-                rows.pop()
-                    .ok_or_else(|| io::Error::other("vnfs returned no directory listing"))?
-                    .map_err(vnfs::error::OpError::into_cause)
-            });
-        let listing = match result {
-            Ok(listing) => listing,
+        let entries = match ctx.backend.read_dir(&vpath, attr_mask(config)) {
+            Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::FileTooLarge => return Ok(None),
             Err(error) => return Err(error),
         };
 
-        Ok(Some(kernel_listing(path, listing.entries)))
+        Ok(Some(kernel_listing(path, entries)))
     })
 }
 
