@@ -17,7 +17,7 @@
 //! before listing.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::SystemTime;
 
@@ -82,13 +82,13 @@ fn entry_time(metadata: &Metadata, field: MetadataTimeField) -> Option<SystemTim
 }
 
 fn usage_from_attrs(
-    path: &Path,
+    path: impl Into<PathBuf>,
     attrs: &Metadata,
     options: &TraversalOptions,
 ) -> io::Result<Usage> {
     attrs.require(attr_mask(options))?;
     Ok(Usage {
-        path: path.to_path_buf(),
+        path: path.into(),
         // Directories report zero apparent size, like `Stat::new`.
         size: if attrs.file_type() == VfType::Directory {
             0
@@ -276,7 +276,8 @@ fn traverse_pages(
         for entry in listing.entries {
             let position = directories[parent].entries;
             directories[parent].entries += 1;
-            let rendered = paths.render(entry.path())?;
+            let (path, attrs) = entry.into_parts();
+            let rendered = paths.render(&path)?;
             let name = rendered.file_name().map(|n| n.to_string_lossy());
             let excluded = options.excludes.iter().any(|pattern| {
                 pattern.matches(&rendered.to_string_lossy())
@@ -290,28 +291,25 @@ fn traverse_pages(
                         translate!("du-verbose-ignored", "path" => rendered.quote())
                     );
                 }
-                if entry.attrs().is_dir() {
-                    pruned.push(entry.path().to_path_buf());
+                if attrs.is_dir() {
+                    pruned.push(path);
                 }
                 continue;
             }
-            let usage = usage_from_attrs(&rendered, entry.attrs(), options)
+            let usage = usage_from_attrs(rendered, &attrs, options)
                 .map_err(|_| io::Error::from_raw_os_error(libc::ENOTSUP))?;
-            if entry.attrs().is_dir() {
+            if attrs.is_dir() {
                 if !options.count_links
-                    && let Some(id) = file_info(entry.attrs())
+                    && let Some(id) = file_info(&attrs)
                 {
-                    if !options.count_links && counted.contains(&id) {
-                        pruned.push(entry.path().to_path_buf());
+                    if counted.contains(&id) {
+                        pruned.push(path);
                         continue;
                     }
                     directory_ids.push(id);
                 }
                 let child = directories.len();
-                if positions
-                    .insert(entry.path().to_path_buf(), child)
-                    .is_some()
-                {
+                if positions.insert(path, child).is_some() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "du: duplicate directory",
@@ -326,7 +324,7 @@ fn traverse_pages(
                 });
             } else {
                 if !options.count_links
-                    && let Some(info) = file_info(entry.attrs())
+                    && let Some(info) = file_info(&attrs)
                 {
                     // A move can expose the same single-link inode in
                     // a later page. Link counts may also change between
@@ -335,7 +333,7 @@ fn traverse_pages(
                     if counted.contains(&info) {
                         continue;
                     }
-                    if entry.attrs().nlink() != Some(1) || linked.contains_key(&info) {
+                    if attrs.nlink() != Some(1) || linked.contains_key(&info) {
                         // Discovery is batched, but hard-link attribution
                         // follows the original DFS. Retain only linked files;
                         // ordinary one-link files are consumed immediately.
