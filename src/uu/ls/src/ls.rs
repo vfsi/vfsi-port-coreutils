@@ -1499,7 +1499,7 @@ fn list_recursive_vf<O: LsOutput>(
     let mut entries = Vec::new();
     let mut i = 0usize;
     let outcome = nfs::try_visit_walk_vf(root.path(), config, |w| {
-        let path = PathBuf::from(&w.path);
+        let path = w.path;
         let path_data = PathData::new(path.clone().into(), None, None, config, false, false);
         output.write_dir_header(&path_data, config, i == 0 && pos == 0 && files_is_empty)?;
 
@@ -1522,20 +1522,25 @@ fn list_recursive_vf<O: LsOutput>(
                 true,
             ));
         }
-        for a in &w.entries {
-            let name = a.file_name().map(OsStr::to_os_string).unwrap_or_default();
-            if !display::should_display(&name, config) {
-                continue;
+        let entry_count = w.entries.len();
+        for entry in w.entries {
+            let name = entry.file_name().expect("validated directory entry");
+            if display::should_display(name, config) {
+                entries.push(PathData::from_vf(
+                    path.join(name),
+                    name.to_owned(),
+                    entry,
+                    config,
+                ));
             }
-            entries.push(PathData::from_vf(path.join(&name), name, a.clone(), config));
         }
         sort_entries(&mut entries, config);
         write_directory_entries(&entries, config, output)?;
         if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") && i < 3 {
             eprintln!(
                 "[profile]   dir{i} {} entries={} sofar_ms={:.1}",
-                w.path.display(),
-                w.entries.len(),
+                path.display(),
+                entry_count,
                 t0.elapsed().as_secs_f64() * 1000.0
             );
         }
