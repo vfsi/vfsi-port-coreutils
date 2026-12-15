@@ -31,8 +31,8 @@ use uucore::translate;
 use uucore::vnfs::Session;
 use vnfs::directory::FsObjId;
 use vnfs::directory::{
-    Attributes, Attrs as Metadata, DirectoryListing, FileType as VfType, ListDirControl,
-    TraversalCompletion,
+    Attributes, Attrs as Metadata, AttrsOptions, DirectoryListing, FileType as VfType,
+    ListDirControl, TraversalCompletion,
 };
 use vnfs::files::{Vfsi, VfsiExt};
 #[cfg(test)]
@@ -166,7 +166,7 @@ fn traverse<F: Vfsi>(
 ) -> io::Result<Usage> {
     let masks = attr_mask(options);
     let root_attrs = backend
-        .symlink_attrs_with(vroot, masks)
+        .attrs_with_options(vroot, AttrsOptions::nofollow(masks))
         .map_err(io::Error::other)?;
 
     let root_id = root_attrs.fs_obj_id().ok_or_else(|| {
@@ -201,7 +201,7 @@ fn traverse<F: Vfsi>(
         counted,
         |visitor| {
             backend
-                .visit_dir_pages(
+                .walk_pages(
                     &[vroot],
                     backend
                         .limits()
@@ -476,7 +476,6 @@ mod tests {
     use super::*;
     use crate::Deref;
     use std::path::PathBuf;
-    use vnfs::directory::AttrsOptions;
 
     fn options() -> TraversalOptions {
         TraversalOptions {

@@ -318,7 +318,7 @@ fn visit_ordered<F: vnfs::Vfsi>(
     };
     let mut delivered = false;
     let mut output_error = None;
-    let result = fs.visit_dirs_ordered(
+    let result = fs.walk_tree_ordered(
         &root,
         fs.limits()
             .walk_options()
@@ -582,7 +582,7 @@ mod tests {
         let fields = Attributes::MODE | Attributes::SIZE | Attributes::BLOCKS;
         let mut tree = Vec::new();
         backend
-            .visit_dirs_ordered(
+            .walk_tree_ordered(
                 "/",
                 backend.limits().walk_options().with_fields(fields),
                 |a, b| b.path().cmp(a.path()),
@@ -708,8 +708,8 @@ mod tests {
         let link = root.path().join("first/z-link");
         std::os::unix::fs::symlink("../target-file", &link).unwrap();
         let fs = Posix::new(root.path()).unwrap();
-        let first = fs.read_dir("/first").unwrap();
-        let second = fs.read_dir("/second").unwrap();
+        let first = fs.list("/first").unwrap();
+        let second = fs.list("/second").unwrap();
         let find = |name| {
             first
                 .iter()
@@ -746,7 +746,7 @@ mod tests {
         std::os::unix::fs::symlink("dir", root.path().join("a-dir-link")).unwrap();
         std::os::unix::fs::symlink("missing", root.path().join("broken-link")).unwrap();
         let fs = Posix::new(root.path()).unwrap();
-        let entries = fs.read_dir("/").unwrap();
+        let entries = fs.list("/").unwrap();
         let mapper = PathMapper::new(root.path()).unwrap();
         let matches = crate::uu_app().get_matches_from(["ls"]);
         let mut config = Config::from(&matches, None).unwrap();
