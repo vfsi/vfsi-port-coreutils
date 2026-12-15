@@ -890,7 +890,7 @@ mod vfsi_colors {
         let _socket = std::os::unix::net::UnixListener::bind(root.path().join("socket")).unwrap();
         let fs = vnfs::posix::Posix::new(root.path()).unwrap();
         let entries = fs
-            .read_dir_with_options(
+            .list_with_options(
                 "/",
                 vnfs::directory::ListDirOptions::new().with_fields(
                     vnfs::directory::Attributes::MODE | vnfs::directory::Attributes::NLINK,

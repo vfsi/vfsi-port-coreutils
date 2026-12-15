@@ -106,8 +106,8 @@ impl Session {
     ) -> VfResult<Vec<vnfs::directory::Attrs>> {
         let options = vnfs::directory::AttrsOptions::nofollow(fields).with_required_fields(fields);
         match self {
-            Self::Dummy { fs, .. } => fs.attrs_batch(paths, options),
-            Self::Nfs { session, .. } => session.fs().attrs_batch(paths, options),
+            Self::Dummy { fs, .. } => fs.attrs_targets_with_options(paths, options),
+            Self::Nfs { session, .. } => session.fs().attrs_targets_with_options(paths, options),
         }
         .map_err(vnfs::error::IndexedError::into_cause)
     }
@@ -122,8 +122,8 @@ impl Session {
     pub fn read_dir(&self, path: &Path, fields: Attributes) -> VfResult<Vec<DirEntry>> {
         let options = Self::listing_options(fields);
         match self {
-            Self::Dummy { fs, .. } => fs.read_dir_with_options(path, options),
-            Self::Nfs { session, .. } => session.fs().read_dir_with_options(path, options),
+            Self::Dummy { fs, .. } => fs.list_with_options(path, options),
+            Self::Nfs { session, .. } => session.fs().list_with_options(path, options),
         }
     }
 
@@ -134,8 +134,8 @@ impl Session {
     ) -> vnfs::VecResult<DirectoryListing> {
         let options = Self::listing_options(fields);
         match self {
-            Self::Dummy { fs, .. } => fs.read_dirs_each(dirs, options),
-            Self::Nfs { session, .. } => session.fs().read_dirs_each(dirs, options),
+            Self::Dummy { fs, .. } => fs.list_dirs_each(dirs, options),
+            Self::Nfs { session, .. } => session.fs().list_dirs_each(dirs, options),
         }
     }
 
