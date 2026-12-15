@@ -181,7 +181,7 @@ fn prepare_server_copy_batch(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let mut seen_destinations = HashSet::new();
+    let mut seen_names = HashSet::with_capacity(sources.len());
     let mut plans = Vec::with_capacity(sources.len());
     let mut pairs = Vec::with_capacity(sources.len());
     let Ok(paths) = PathMapper::new(target_mount.mount_point()) else {
@@ -201,7 +201,7 @@ fn prepare_server_copy_batch(
             return Ok(false);
         };
         let dest = target.join(name);
-        if dest.exists() || !seen_destinations.insert(dest.clone()) {
+        if !seen_names.insert(name) || dest.exists() {
             return Ok(false);
         }
         let temp = target.join(format!(".vfsi-cp-{}-{nonce}-{i}", std::process::id()));
@@ -300,7 +300,7 @@ pub fn prepare_batch(
             continue;
         }
         selected_mount.get_or_insert_with(|| mount.clone());
-        selected.push(source.clone());
+        selected.push(source.as_path());
     }
     if selected.len() < 2 {
         return Ok(());
@@ -330,7 +330,7 @@ pub fn prepare_batch(
     CTX.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.as_ref().is_none_or(|ctx| !ctx.backend.matches(&mount)) {
-            let Ok(context) = make_context(mount.clone()) else {
+            let Ok(context) = make_context(mount) else {
                 return Ok(());
             };
             *slot = Some(context);
@@ -358,7 +358,7 @@ pub fn prepare_batch(
 
 fn prefetch_regular_files(
     backend: &Backend,
-    sources: &[PathBuf],
+    sources: &[impl AsRef<Path>],
     budget: usize,
     max_file_bytes: usize,
 ) -> vnfs::Result<HashMap<PathBuf, Vec<u8>>> {
@@ -384,7 +384,7 @@ fn prefetch_regular_files(
             continue;
         }
         remaining -= size;
-        selected.push(source.clone());
+        selected.push(source.as_ref().to_owned());
         operands.push(path);
     }
     if selected.len() < 2 {
@@ -636,9 +636,7 @@ fn stream_entries(
                 return None;
             }
             let name = source.file_name()?;
-            if !names.insert(name.to_owned())
-                || source.as_os_str().as_encoded_bytes().ends_with(b"/")
-            {
+            if !names.insert(name) || source.as_os_str().as_encoded_bytes().ends_with(b"/") {
                 return None;
             }
             let dest = target.join(name);
