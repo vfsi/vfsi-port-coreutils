@@ -1546,9 +1546,8 @@ fn list_recursive_vf<O: LsOutput>(
         write_directory_entries(&entries, config, output)?;
         if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") && i < 3 {
             eprintln!(
-                "[profile]   dir{i} {} entries={} sofar_ms={:.1}",
+                "[profile]   dir{i} {} entries={entry_count} sofar_ms={:.1}",
                 path.display(),
-                entry_count,
                 t0.elapsed().as_secs_f64() * 1000.0
             );
         }
