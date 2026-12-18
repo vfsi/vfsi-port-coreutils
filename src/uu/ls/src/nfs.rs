@@ -318,7 +318,7 @@ fn visit_ordered<F: vnfs::Vfsi>(
     };
     let mut delivered = false;
     let mut output_error = None;
-    let result = fs.walk_tree_ordered(
+    let result = fs.walk_ordered(
         &root,
         fs.limits()
             .walk_options()
@@ -582,7 +582,7 @@ mod tests {
         let fields = Attributes::MODE | Attributes::SIZE | Attributes::BLOCKS;
         let mut tree = Vec::new();
         backend
-            .walk_tree_ordered(
+            .walk_ordered(
                 "/",
                 backend.limits().walk_options().with_fields(fields),
                 |a, b| b.path().cmp(a.path()),
