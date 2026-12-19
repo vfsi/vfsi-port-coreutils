@@ -2161,7 +2161,7 @@ mod shared_order_tests {
 mod vfsi_output_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use vnfs::directory::{Attributes, ListDirOptions};
+    use vnfs::directory::Attributes;
     use vnfs::files::VfsiExt;
 
     #[test]
@@ -2172,7 +2172,7 @@ mod vfsi_output_tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
         let fs = vnfs::posix::Posix::new(root.path()).unwrap();
         let attrs = fs
-            .list_with_options("/", ListDirOptions::new().with_fields(Attributes::MODE))
+            .list_with_options("/", Attributes::MODE)
             .unwrap()
             .pop()
             .unwrap();

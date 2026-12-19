@@ -104,7 +104,7 @@ impl Session {
         paths: &[PathBuf],
         fields: Attributes,
     ) -> VfResult<Vec<vnfs::directory::Attrs>> {
-        let options = vnfs::directory::AttrsOptions::nofollow(fields).with_required_fields(fields);
+        let options = vnfs::directory::AttrsOptions::nofollow(fields).require_all();
         match self {
             Self::Dummy { fs, .. } => fs.attrs_targets_with_options(paths, options),
             Self::Nfs { session, .. } => session.fs().attrs_targets_with_options(paths, options),
@@ -114,9 +114,7 @@ impl Session {
 
     fn listing_options(fields: Attributes) -> ListDirOptions {
         // Named attributes are optional even when requested.
-        ListDirOptions::new()
-            .with_fields(fields)
-            .with_required_fields(fields - Attributes::NAMED_ATTR)
+        ListDirOptions::from(fields).with_required_fields(fields - Attributes::NAMED_ATTR)
     }
 
     pub fn read_dir(&self, path: &Path, fields: Attributes) -> VfResult<Vec<DirEntry>> {

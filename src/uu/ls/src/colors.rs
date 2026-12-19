@@ -892,9 +892,7 @@ mod vfsi_colors {
         let entries = fs
             .list_with_options(
                 "/",
-                vnfs::directory::ListDirOptions::new().with_fields(
-                    vnfs::directory::Attributes::MODE | vnfs::directory::Attributes::NLINK,
-                ),
+                vnfs::directory::Attributes::MODE | vnfs::directory::Attributes::NLINK,
             )
             .unwrap();
         let matches = crate::uu_app().get_matches_from(["ls", "--color=always"]);

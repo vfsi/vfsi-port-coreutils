@@ -493,9 +493,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("empty"), b"").unwrap();
         let fs = Posix::new(root.path()).unwrap();
-        let partial = fs
-            .attrs_with_options("/empty", AttrsOptions::new().with_fields(Attributes::MODE))
-            .unwrap();
+        let partial = fs.attrs_with_options("/empty", Attributes::MODE).unwrap();
         assert_eq!(
             usage_from_attrs(Path::new("empty"), &partial, &options())
                 .err()
@@ -504,10 +502,7 @@ mod tests {
             io::ErrorKind::Unsupported
         );
         let full = fs
-            .attrs_with_options(
-                "/empty",
-                AttrsOptions::new().with_fields(attr_mask(&options())),
-            )
+            .attrs_with_options("/empty", attr_mask(&options()))
             .unwrap();
         assert_eq!(
             usage_from_attrs(Path::new("empty"), &full, &options())
@@ -557,9 +552,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let fs = Posix::new(root.path()).unwrap();
         let options = options();
-        let attrs = fs
-            .attrs_with_options("/", AttrsOptions::new().with_fields(attr_mask(&options)))
-            .unwrap();
+        let attrs = fs.attrs_with_options("/", attr_mask(&options)).unwrap();
         let (tx, rx) = mpsc::channel();
         let mut output = Output::new(&tx);
         let result = traverse_pages(
@@ -682,16 +675,12 @@ mod tests {
             // filesystem enumeration order itself is deliberately unspecified.
             let fs = Posix::new(dir.path()).unwrap();
             let mut first = None;
-            fs.walk(
-                "/",
-                WalkOptions::new(fs.limits().walk_options()).with_enter_leave(true),
-                |event| {
-                    if event.kind == WalkEventKind::Entry && first.is_none() {
-                        first = Some(event.entry.path().to_path_buf());
-                    }
-                    Ok(WalkControl::Continue)
-                },
-            )
+            fs.walk("/", WalkOptions::tree().with_enter_leave(true), |event| {
+                if event.kind == WalkEventKind::Entry && first.is_none() {
+                    first = Some(event.entry.path().to_path_buf());
+                }
+                Ok(WalkControl::Continue)
+            })
             .unwrap();
             let first = first.unwrap();
             let inside = first == Path::new("/a/first");
@@ -728,14 +717,9 @@ mod tests {
                 std::fs::hard_link(dir.path().join("source"), dir.path().join("extra")).unwrap();
             }
             let fs = Posix::new(dir.path()).unwrap();
-            let root = fs
-                .attrs_with_options("/", AttrsOptions::new().with_fields(attr_mask(&options())))
-                .unwrap();
+            let root = fs.attrs_with_options("/", attr_mask(&options())).unwrap();
             let first = fs
-                .attrs_with_options(
-                    "/source",
-                    AttrsOptions::new().with_fields(attr_mask(&options())),
-                )
+                .attrs_with_options("/source", attr_mask(&options()))
                 .unwrap();
             if second_links > first_links {
                 std::fs::hard_link(dir.path().join("source"), dir.path().join("extra")).unwrap();
@@ -744,10 +728,7 @@ mod tests {
             }
             std::fs::rename(dir.path().join("source"), dir.path().join("destination")).unwrap();
             let second = fs
-                .attrs_with_options(
-                    "/destination",
-                    AttrsOptions::new().with_fields(attr_mask(&options())),
-                )
+                .attrs_with_options("/destination", attr_mask(&options()))
                 .unwrap();
             assert_eq!(first.file_id(), second.file_id());
             assert_eq!(first.nlink(), Some(first_links));
@@ -824,10 +805,7 @@ mod tests {
         std::fs::hard_link(dir.path().join("a/file"), dir.path().join("b/alias")).unwrap();
         let fs = Posix::new(dir.path()).unwrap();
         let attrs = fs
-            .attrs_with_options(
-                "/a/file",
-                AttrsOptions::new().with_fields(attr_mask(&options())),
-            )
+            .attrs_with_options("/a/file", attr_mask(&options()))
             .unwrap();
         let identity = file_info(&attrs).unwrap();
         assert_eq!(Some(identity.fs_id()), attrs.fs_id());
