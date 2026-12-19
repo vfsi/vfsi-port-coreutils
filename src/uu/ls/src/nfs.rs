@@ -199,19 +199,24 @@ pub fn try_open_many_vf(
     }
     CTX.with(|c| {
         let mut ctx = c.borrow_mut();
-        let mut out: Vec<Option<LsReadDir>> =
-            std::iter::repeat_with(|| None).take(dirs.len()).collect();
+        let fields = attr_mask(config);
+        let mut out: Vec<Option<LsReadDir>> = Vec::new();
         for (mount, indices) in groups {
             let Ok(mount) = mount.into_mount_root() else {
                 continue;
             };
             let ctx = context_for(&mut ctx, &mount)?;
+            if indices.len() == dirs.len() {
+                return Ok(Some(ctx_open_many(ctx, dirs, fields)));
+            }
             let grouped: Vec<&Path> = indices.iter().map(|&i| dirs[i]).collect();
-            let listings = ctx_open_many(ctx, &grouped, attr_mask(config));
+            let listings = ctx_open_many(ctx, &grouped, fields);
+            out.resize_with(dirs.len(), || None);
             for (index, listing) in indices.into_iter().zip(listings) {
                 out[index] = listing;
             }
         }
+        out.resize_with(dirs.len(), || None);
         Ok(Some(out))
     })
 }
