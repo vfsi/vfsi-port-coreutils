@@ -986,7 +986,7 @@ impl StatPrinter {
                     if stat_info.depth == 0 || (count_separate_dirs && stat_info.is_dir) {
                         grand_total += size;
                     }
-                    if track_total_time && let Some(time) = stat_info.stat.latest_time {
+                    if track_total_time && let Some(time) = stat_info.usage.latest_time {
                         grand_time = grand_time.max(time);
                     }
 
@@ -1047,11 +1047,20 @@ impl StatPrinter {
         }
     }
 
-    fn print_stat(&self, usage: &Usage, size: u64) -> UResult<()> {
-        write!(stdout(), "{}\t", self.convert_size(size))?;
+    fn print_stat(&self, stat: &Usage, size: u64) -> UResult<()> {
+        self.write_size_and_time(size, stat.latest_time)?;
+        print_verbatim(&stat.path)?;
+        write!(stdout(), "{}", self.line_ending)?;
+
+        Ok(())
+    }
+
+    fn write_size_and_time(&self, size: u64, time: Option<SystemTime>) -> UResult<()> {
+        stdout().write_all(&self.convert_size(size))?;
+        write!(stdout(), "\t")?;
 
         if self.time.is_some() {
-            if let Some(time) = usage.latest_time {
+            if let Some(time) = time {
                 format_system_time(
                     &mut stdout(),
                     time,
@@ -1063,9 +1072,6 @@ impl StatPrinter {
                 write!(stdout(), "???\t")?;
             }
         }
-
-        print_verbatim(&usage.path)?;
-        write!(stdout(), "{}", self.line_ending)?;
 
         Ok(())
     }
@@ -1342,7 +1348,11 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
                 Ok(Some(usage)) if usage.inodes == 0 => continue 'loop_file,
                 Ok(Some(usage)) => {
                     print_tx
-                        .send(Ok(StatPrintInfo { usage, depth: 0 }))
+                        .send(Ok(StatPrintInfo {
+                            usage,
+                            depth: 0,
+                            is_dir: stat.as_ref().is_ok_and(|s| s.metadata.is_dir()),
+                        }))
                         .map_err(|e| USimpleError::new(1, e.to_string()))?;
                     continue 'loop_file;
                 }
@@ -1377,6 +1387,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
                             .send(Ok(StatPrintInfo {
                                 usage: stat.usage(),
                                 depth: 0,
+                                is_dir,
                             }))
                             .map_err(|e| USimpleError::new(1, e.to_string()))?;
                     }
@@ -1411,6 +1422,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
                     .send(Ok(StatPrintInfo {
                         usage: stat.usage(),
                         depth: 0,
+                        is_dir,
                     }))
                     .map_err(|e| USimpleError::new(1, e.to_string()))?;
             } else {

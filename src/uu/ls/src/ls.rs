@@ -26,7 +26,6 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use thiserror::Error;
 #[cfg(all(feature = "vnfs", target_os = "linux"))]
 use vnfs::directory::DirEntry as VnfsDirEntry;
 
@@ -997,6 +996,9 @@ impl<'a> PathData<'a> {
     }
 
     fn cached_file_type(&self) -> Option<&CachedFileType> {
+        if self.must_dereference {
+            self.metadata();
+        }
         self.ft
             .get_or_init(|| {
                 self.metadata().map(|metadata| CachedFileType {
@@ -1426,11 +1428,18 @@ fn collect_directory_entries<O: LsOutput>(
                 show!(LsError::IOError(err));
             }
             Ok(LsDirEntry::Std(dir_entry)) => {
-                if should_display_dir_entry(&dir_entry, config) {
+                let file_name = dir_entry.file_name();
+                if should_display_dir_entry(&dir_entry, &file_name, config) {
+                    let mut path =
+                        PathBuf::with_capacity(dir.as_os_str().len() + 1 + file_name.len());
+                    if !dir_is_dot {
+                        path.push(dir);
+                    }
+                    path.push(&file_name);
                     entries.push(PathData::new(
-                        dir_entry.path().into(),
+                        path.into(),
                         Some(dir_entry),
-                        None,
+                        Some(file_name.into()),
                         config,
                         false,
                         false,
@@ -1737,7 +1746,8 @@ fn enter_directory<O: LsOutput>(
                 let child_must_dereference = child.must_dereference;
                 let child_command_line = child.command_line;
 
-                match open_dir(&child_path, config) {
+                let info = match FileInformation::from_path(&child_path, child_must_dereference) {
+                    Ok(info) => info,
                     Err(err) => {
                         output.flush()?;
                         show!(LsError::IOErrorContext(
@@ -1856,11 +1866,13 @@ fn entry_order<E: SortEntry>(config: &Config) -> impl Fn(&E, &E) -> Ordering + '
                 os_str_as_bytes_lossy(b.sort_name()).as_ref(),
             )
             .then(a.sort_path().cmp(b.sort_path())),
-            Sort::Extension => a
-                .sort_path()
-                .extension()
-                .cmp(&b.sort_path().extension())
-                .then(a.sort_path().file_stem().cmp(&b.sort_path().file_stem())),
+            Sort::Extension => {
+                let [ext_a, ext_b] = [a, b].map(|p| {
+                    let name = p.sort_name().as_encoded_bytes();
+                    &name[name.iter().rposition(|&c| c == b'.').unwrap_or(name.len())..]
+                });
+                ext_a.cmp(ext_b).then_with(name_cmp)
+            }
             Sort::Width => a
                 .sort_name()
                 .len()
@@ -1888,7 +1900,7 @@ fn sort_entries(entries: &mut [PathData], config: &Config) {
     if config.sort != Sort::None {
         entries.sort_unstable_by(entry_order(config));
     }
-    if config.reverse {
+    if config.reverse && config.sort != Sort::None {
         entries.reverse();
     }
     if config.group_directories_first && config.sort != Sort::None {
@@ -1982,8 +1994,8 @@ fn get_metadata_with_deref_opt(p_buf: &Path, dereference: bool) -> std::io::Resu
     LsMeta::from_path(p_buf, dereference)
 }
 
-#[allow(unused_variables)]
-fn get_block_size(md: &LsMeta, config: &Config) -> u64 {
+/// Allocated size before block scaling.
+fn get_block_bytes(md: &LsMeta) -> u64 {
     /* GNU ls will display sizes in terms of block size
        md.len() will differ from this value when the file has some holes
     */
@@ -2027,7 +2039,7 @@ fn scale_block_bytes(bytes: u64, config: &Config) -> u64 {
     }
 }
 
-fn get_block_size(md: &Metadata, config: &Config) -> u64 {
+fn get_block_size(md: &LsMeta, config: &Config) -> u64 {
     scale_block_bytes(get_block_bytes(md), config)
 }
 

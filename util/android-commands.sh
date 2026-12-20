@@ -560,6 +560,8 @@ sync_host() {
     cache_dest="$dev_home_dir/${cache_dir_name}"
     repo_dest="$dev_home_dir/coreutils"
 
+    # Keep Termux in the foreground so Android does not freeze its SSH processes.
+    adb shell am start -n com.termux/.HomeActivity || return
     reinit_ssh_connection || return
 
     echo "Running sync host -> image: ${repo}"

@@ -63,10 +63,6 @@ skip = [
   # libntirpc-sys (vnfs)
   { name = "bindgen", version = "0.72.1" },
   { name = "prettyplease", version = "0.2.37" },
-  # bindgen
-  { name = "itertools", version = "0.13.0" },
-  # codspeed-divan-compat-macros
-  { name = "itertools", version = "0.14.0" },
   # lru (via num-prime)
   { name = "hashbrown", version = "0.16.1" },
   # cexpr (via bindgen)

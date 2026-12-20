@@ -10,9 +10,6 @@ use core::ops::RangeInclusive;
 use std::cell::LazyCell;
 #[cfg(unix)]
 use std::fmt::Display;
-#[cfg(unix)]
-#[cfg(windows)]
-use std::fs::Metadata;
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 use std::sync::LazyLock;
@@ -52,8 +49,9 @@ use uucore::{
     format::human::human_readable,
     fs::display_permissions,
     fsext::MetadataTimeField,
-    i18n::{UEncoding, get_ctype_encoding},
-    os_str_as_bytes_lossy,
+    i18n::decimal::locale_grouping_separator,
+    line_ending::LineEnding,
+    os_str_as_bytes_lossy, os_string_from_vec,
     quoting_style::{QuotingStyle, locale_aware_escape_dir_name, locale_aware_escape_name},
     show,
     time::{FormatSystemTimeFallback, format_system_time},
@@ -222,8 +220,8 @@ fn escape_name_with_locale(name: &OsStr, config: &Config) -> OsString {
 }
 
 pub fn should_display(file_name: &OsStr, config: &Config) -> bool {
-    // check if hidden
-    if config.files == Files::Normal && is_hidden(file_name) {
+    #[cfg(not(windows))]
+    if config.files == Files::Normal && file_name.as_encoded_bytes().starts_with(b".") {
         return false;
     }
 
@@ -254,7 +252,9 @@ pub fn should_display(file_name: &OsStr, config: &Config) -> bool {
 
 /// Apply the platform's native hidden-file rules before the common
 /// filename and ignore-pattern filtering.
-pub fn should_display_dir_entry(entry: &DirEntry, config: &Config) -> bool {
+pub fn should_display_dir_entry(entry: &DirEntry, file_name: &OsStr, config: &Config) -> bool {
+    #[cfg(not(windows))]
+    let _ = entry;
     #[cfg(windows)]
     if config.files == Files::Normal
         && entry
@@ -264,7 +264,7 @@ pub fn should_display_dir_entry(entry: &DirEntry, config: &Config) -> bool {
         return false;
     }
 
-    should_display(entry.file_name().as_os_str(), config)
+    should_display(file_name, config)
 }
 
 fn display_dir_entry_size(
@@ -719,7 +719,7 @@ fn display_date(
 }
 
 fn display_len_or_rdev(metadata: &LsMeta, config: &Config) -> SizeOrDeviceId {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "illumos")))]
     {
         let ft = metadata.file_type();
         if ft.is_char_device() || ft.is_block_device() {
@@ -1341,17 +1341,6 @@ fn create_hyperlink(name: &OsStr, path: &PathData) -> OsString {
     ret
 }
 
-fn is_hidden(file_name: &OsStr) -> bool {
-    #[cfg(windows)]
-    {
-        file_name.as_encoded_bytes().starts_with(b".")
-    }
-    #[cfg(not(windows))]
-    {
-        file_name.as_encoded_bytes().starts_with(b".")
-    }
-}
-
 fn update_dired_for_item(
     dired: &mut DiredOutput,
     output_display_len: usize,
@@ -1378,7 +1367,7 @@ fn display_inode(metadata: &LsMeta) -> impl Display {
 }
 
 #[cfg(not(unix))]
-fn display_symlink_count(_metadata: &Metadata) -> String {
+fn display_symlink_count(_metadata: &LsMeta) -> String {
     // Currently not sure of how to get this on Windows, so I'm punting.
     // Git Bash looks like it may do the same thing.
     String::from("1")
@@ -1454,7 +1443,13 @@ fn calculate_padding_collection(
             // the permissions column by one to reserve space for the `+`/`.`
             // indicator.
             {
-                #[cfg(any(not(unix), target_os = "android", target_os = "macos"))]
+                #[cfg(not(any(
+                    target_os = "freebsd",
+                    target_os = "hurd",
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "netbsd"
+                )))]
                 // TODO: See how Mac should work here
                 let is_acl_set = false;
                 #[cfg(any(
@@ -1482,52 +1477,6 @@ fn calculate_padding_collection(
                     .max(padding_collections.major);
             }
         }
-    }
-
-    padding_collections
-}
-
-#[cfg(not(unix))]
-fn display_symlink_count(_metadata: &LsMeta) -> String {
-    // Currently not sure of how to get this on Windows, so I'm punting.
-    // Git Bash looks like it may do the same thing.
-    String::from("1")
-}
-
-#[cfg(not(unix))]
-fn calculate_padding_collection(
-    items: &[PathData],
-    config: &Config,
-    state: &mut ListState,
-) -> PaddingCollection {
-    let mut padding_collections = PaddingCollection {
-        link_count: 1,
-        uname: 1,
-        group: 1,
-        context: 1,
-        size: 1,
-        block_size: 1,
-        permissions: PERMISSIONS_WIDTH,
-    };
-
-    for item in items {
-        if config.alloc_size
-            && let Some(md) = item.metadata()
-        {
-            let block_size_len = display_size(get_block_size(md, config), config).len();
-            padding_collections.block_size = block_size_len.max(padding_collections.block_size);
-        }
-
-        let context_len = item.security_context(config).len();
-        let (link_count_len, uname_len, group_len, size_len, _major_len, _minor_len) =
-            display_dir_entry_size(item, config, state);
-        padding_collections.link_count = link_count_len.max(padding_collections.link_count);
-        padding_collections.uname = uname_len.max(padding_collections.uname);
-        padding_collections.group = group_len.max(padding_collections.group);
-        if config.context {
-            padding_collections.context = context_len.max(padding_collections.context);
-        }
-        padding_collections.size = size_len.max(padding_collections.size);
     }
 
     padding_collections

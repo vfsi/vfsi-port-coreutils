@@ -15,7 +15,7 @@ use crate::{show_error, translate};
 use clap::{Arg, ArgMatches, Command};
 
 use options::traverse;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 use std::collections::HashSet;
 #[cfg(target_os = "linux")]
 use std::ffi::OsStr;
@@ -24,9 +24,13 @@ use std::ffi::OsString;
 #[cfg(not(target_os = "linux"))]
 use walkdir::WalkDir;
 
+#[cfg(target_os = "linux")]
+use crate::features::fs::FileInformation;
 use crate::features::fs::{metadata_is_root_dir, path_is_root_dir};
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use crate::features::safe_traversal::{DirFd, FileInfo, SymlinkBehavior};
+#[cfg(target_os = "linux")]
+use crate::features::safe_traversal::{
+    DirFd, FileInfo, Metadata as TraversalMetadata, PinnedFile, SymlinkBehavior,
+};
 
 use std::fs::Metadata;
 use std::io::Result as IOResult;
@@ -235,7 +239,7 @@ fn report_root(path: &Path) {
 ///
 /// A pathname can be re-pointed between the stat and the open, so comparing
 /// (device, inode) is what detects the swap. The descriptor cannot be re-pointed after.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 fn fd_is(dir_fd: &DirFd, meta: &Metadata) -> std::io::Result<bool> {
     let opened = FileInfo::from_stat(&dir_fd.fstat()?);
     Ok(opened == FileInfo::new(meta.dev(), meta.ino()))
@@ -295,15 +299,9 @@ impl ChownExecutor {
         // Resolve the operand once. `--from`, `--preserve-root` and the
         // directory-vs-file classification were all decided on `meta`; re-opening the
         // pathname would let a swap apply those decisions to a different object.
-        // On Android, WalkDir 2.5.1 tries to reopen ancestors above the
-        // operand during -L cycle checks. The app may lack read access to
-        // those directories, so use the already-open traversal descriptors.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let use_directory_fds = cfg!(target_os = "linux")
-            || (self.recursive && self.traverse_symlinks == TraverseSymlinks::All);
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        // We cannot check path.is_dir() here, as this would resolve symlinks.
-        let operand_fd = if use_directory_fds && meta.is_dir() {
+        #[cfg(target_os = "linux")]
+        // We cannot check path.is_dir() here, as this would resolve symlinks
+        let operand_fd = if meta.is_dir() {
             match DirFd::open(path, SymlinkBehavior::Follow) {
                 Ok(dir_fd) => match fd_is(&dir_fd, &meta) {
                     Ok(true) => Some(dir_fd),
@@ -337,7 +335,39 @@ impl ChownExecutor {
         };
 
         let ret = if self.matched(meta.uid(), meta.gid()) {
-            let change_path_owner = || {
+            // Use safe syscalls for root directory to prevent TOCTOU attacks on Linux
+            #[cfg(target_os = "linux")]
+            let chown_result = if let Some(dir_fd) = operand_fd.as_ref() {
+                self.safe_chown_dir(dir_fd, path, &meta)
+                    .map(|_| String::new())
+            } else if meta.is_dir() && self.recursive {
+                // The open failed; safe_dive_into reports it. As with GNU,
+                // a directory that -R cannot read is left alone.
+                Ok(String::new())
+            } else if !matches!(self.filter, IfFrom::All) {
+                // `--from` was judged on `meta`, so change that very file, held
+                // open, and not whatever a rename may have put under `path` since.
+                let held = PinnedFile::open(path, self.dereference.into())
+                    .and_then(|file| self.hold(&meta, file));
+                // Replaced: as with GNU, fail with no error, only -v's line. There is
+                // nothing to recurse into, so return now.
+                let Some(file) = held.transpose() else {
+                    self.report_failed_change(path, &meta);
+                    return 1;
+                };
+                // A file gone since the stat fails the change, as it did by path. Only
+                // the parts asked for are passed, so one changed meanwhile isn't undone.
+                report_chown(
+                    path,
+                    &meta,
+                    self.dest_uid,
+                    self.dest_gid,
+                    self.verbosity.clone(),
+                    |_, _| file?.chown(self.dest_uid, self.dest_gid),
+                )
+            } else {
+                // Change anything else, including a directory that could not
+                // be opened, by name.
                 wrap_chown(
                     path,
                     &meta,
@@ -348,21 +378,15 @@ impl ChownExecutor {
                 )
             };
 
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            let chown_result = if use_directory_fds && meta.is_dir() {
-                match operand_fd.as_ref() {
-                    Some(dir_fd) => self
-                        .safe_chown_dir(dir_fd, path, &meta)
-                        .map(|_| String::new()),
-                    // The open failed; safe_dive_into reports it.
-                    None => Ok(String::new()),
-                }
-            } else {
-                change_path_owner()
-            };
-
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            let chown_result = change_path_owner();
+            #[cfg(not(target_os = "linux"))]
+            let chown_result = wrap_chown(
+                path,
+                &meta,
+                self.dest_uid,
+                self.dest_gid,
+                self.dereference,
+                self.verbosity.clone(),
+            );
 
             match chown_result {
                 Ok(n) => {
@@ -390,24 +414,21 @@ impl ChownExecutor {
             )
         };
 
-        if !self.recursive {
-            return ret;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            ret | self.safe_dive_into(&root, &meta, operand_fd)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            #[cfg(target_os = "android")]
-            if use_directory_fds {
-                return ret | self.safe_dive_into(&root, &meta, operand_fd);
+        if self.recursive {
+            #[cfg(target_os = "linux")]
+            {
+                ret | self.safe_dive_into(&root, &meta, operand_fd)
             }
-            ret | self.dive_into(&root)
+            #[cfg(not(target_os = "linux"))]
+            {
+                ret | self.dive_into(&root)
+            }
+        } else {
+            ret
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     fn safe_chown_dir(&self, dir_fd: &DirFd, path: &Path, meta: &Metadata) -> Result<(), String> {
         std::os::unix::fs::fchown(dir_fd, self.dest_uid, self.dest_gid).map_err(|e| {
             format!(
@@ -463,7 +484,7 @@ impl ChownExecutor {
     }
 
     /// `operand_fd` is the descriptor `traverse` opened and verified against `meta`.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     fn safe_dive_into<P: AsRef<Path>>(
         &self,
         root: P,
@@ -500,28 +521,26 @@ impl ChownExecutor {
 
         let mut ancestors = HashSet::new();
         let mut ret = 0;
-        self.safe_traverse_dir::<{ cfg!(target_os = "android") }>(
-            dir_fd,
-            root,
-            &mut ret,
-            &mut ancestors,
-        );
+        self.safe_traverse_dir(&dir_fd, root, &mut ret, &mut ancestors);
         ret
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn safe_traverse_dir<const RELEASE_PARENT: bool>(
+    #[cfg(target_os = "linux")]
+    fn safe_traverse_dir(
         &self,
-        dir_fd: DirFd,
+        dir_fd: &DirFd,
         dir_path: &Path,
         ret: &mut i32,
-        ancestors: &mut HashSet<FileInfo>,
+        ancestors: &mut HashSet<FileInformation>,
     ) {
         // Cycle detection: identify this directory by (dev, ino) via the already-open
         // fd. Using the fd is TOCTOU-safe (no path re-resolution through symlinks) and
         // avoids a redundant path walk. If it's already on the current path, it's a cycle.
-        let dir_info = dir_fd.fstat().ok().map(|stat| FileInfo::from_stat(&stat));
-        if dir_info.is_some_and(|info| !ancestors.insert(info)) {
+        let dir_info = FileInformation::from_file(dir_fd).ok();
+        if dir_info
+            .as_ref()
+            .is_some_and(|info| !ancestors.insert(info.clone()))
+        {
             return; // cycle detected, stop silently
         }
 
@@ -537,17 +556,11 @@ impl ChownExecutor {
                         strip_errno(&e)
                     );
                 }
-                if let Some(info) = dir_info {
-                    ancestors.remove(&info);
-                }
                 return;
             }
         };
 
-        let mut active_dir = Some(dir_fd);
-        let mut entries = entries.into_iter().peekable();
-        while let Some(entry_name) = entries.next() {
-            let dir_fd = active_dir.as_ref().expect("current directory descriptor");
+        for entry_name in entries {
             let entry_path = dir_path.join(&entry_name);
 
             // Get metadata for the entry
@@ -567,30 +580,11 @@ impl ChownExecutor {
                 }
             };
 
-            // Preserve Android's cycle handling: report the loop before
-            // applying the ownership change to the ancestor again.
-            #[cfg(target_os = "android")]
-            if follow && meta.is_dir() && ancestors.contains(&FileInfo::new(meta.dev(), meta.ino()))
-            {
-                *ret = 1;
-                if self.verbosity.level != VerbosityLevel::Silent {
-                    show_error!(
-                        "{}",
-                        translate!(
-                            "perms-cannot-access",
-                            "file" => entry_path.quote(),
-                            "error" => translate!("error-too-many-symlink-levels")
-                        )
-                    );
-                }
-                continue;
-            }
-
             if self.preserve_root
                 && is_root(&entry_path, self.traverse_symlinks == TraverseSymlinks::All)
             {
                 *ret = 1;
-                break;
+                return;
             }
 
             // Check if we should chown this entry
@@ -640,40 +634,7 @@ impl ChownExecutor {
             if meta.is_dir() && (follow || !meta.file_type().is_symlink()) {
                 match dir_fd.open_subdir(&entry_name, follow.into()) {
                     Ok(subdir_fd) => {
-                        if RELEASE_PARENT {
-                            // Android apps can have small descriptor limits.
-                            drop(active_dir.take());
-                        }
-                        self.safe_traverse_dir::<RELEASE_PARENT>(
-                            subdir_fd,
-                            &entry_path,
-                            ret,
-                            ancestors,
-                        );
-                        if RELEASE_PARENT && entries.peek().is_some() {
-                            let Some(reopened) = self.try_open_dir(dir_path) else {
-                                *ret = 1;
-                                break;
-                            };
-                            if !dir_info.is_some_and(|info| {
-                                reopened
-                                    .fstat()
-                                    .is_ok_and(|stat| FileInfo::from_stat(&stat) == info)
-                            }) {
-                                *ret = 1;
-                                if self.verbosity.level != VerbosityLevel::Silent {
-                                    show_error!(
-                                        "{}",
-                                        translate!(
-                                            "perms-cannot-access-replaced",
-                                            "file" => dir_path.quote()
-                                        )
-                                    );
-                                }
-                                break;
-                            }
-                            active_dir = Some(reopened);
-                        }
+                        self.safe_traverse_dir(&subdir_fd, &entry_path, ret, ancestors);
                     }
                     Err(e) => {
                         *ret = 1;
@@ -887,7 +848,7 @@ impl ChownExecutor {
     }
 
     /// Try to open directory with error reporting
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     fn try_open_dir(&self, path: &Path) -> Option<DirFd> {
         DirFd::open(path, SymlinkBehavior::Follow)
             .map_err(|e| {
@@ -903,7 +864,7 @@ impl ChownExecutor {
 
     /// Report ownership change with proper verbose output
     /// Returns 0 on success
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     fn report_ownership_change_success(
         &self,
         path: &Path,
@@ -1181,7 +1142,7 @@ mod tests {
     use tempfile::tempdir;
 
     /// `fd_is` must accept the directory that was stat'd and reject anything else.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_fd_is_identifies_the_stated_directory() {
         let temp_dir = tempdir().unwrap();
@@ -1206,68 +1167,42 @@ mod tests {
         assert!(fd_is(&link_fd, &meta).unwrap());
     }
 
+    /// `hold` must refuse a file renamed over the one that passed `--from`,
+    /// even one that would pass too, and a file that no longer passes.
     #[cfg(target_os = "linux")]
     #[test]
-    fn bounded_directory_walk_visits_deep_tree_and_siblings() {
-        const CHILD: &str = "UUTILS_TEST_BOUNDED_OWNERSHIP_WALK";
-        if std::env::var_os(CHILD).is_none() {
-            let (_, module) = module_path!().split_once("::").unwrap();
-            let test = format!("{module}::bounded_directory_walk_visits_deep_tree_and_siblings");
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &test, "--nocapture"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(
-                result.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&result.stdout),
-                String::from_utf8_lossy(&result.stderr)
-            );
-            let output = String::from_utf8_lossy(&result.stdout);
-            assert!(output.contains("deep-leaf"), "{output}");
-            assert!(output.contains("root-sibling"), "{output}");
-            return;
-        }
-
-        let limit = libc::rlimit {
-            rlim_cur: 24,
-            rlim_max: 24,
-        };
-        // Only this child process uses the reduced descriptor limit.
-        assert_eq!(
-            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) },
-            0
-        );
-
-        let tree = tempdir().unwrap();
-        let root = tree.path();
-        std::fs::write(root.join("root-sibling"), b"").unwrap();
-        let deep = (0..40).fold(root.to_path_buf(), |path, _| path.join("d"));
-        std::fs::create_dir_all(&deep).unwrap();
-        std::fs::write(deep.join("deep-leaf"), b"").unwrap();
-
-        let executor = ChownExecutor {
+    fn test_hold_refuses_another_file() {
+        let temp_dir = tempdir().unwrap();
+        let item = temp_dir.path().join("item");
+        std::fs::write(&item, "").unwrap();
+        std::fs::write(temp_dir.path().join("other"), "").unwrap();
+        let meta = std::fs::metadata(&item).unwrap();
+        let dir_fd = DirFd::open(temp_dir.path(), SymlinkBehavior::Follow).unwrap();
+        let name = OsStr::new("item");
+        let entry_meta = dir_fd.metadata_at(name, SymlinkBehavior::NoFollow).unwrap();
+        let open = || PinnedFile::open(&item, SymlinkBehavior::Follow).unwrap();
+        let mut executor = ChownExecutor {
             dest_uid: None,
             dest_gid: None,
             raw_owner: String::new(),
-            traverse_symlinks: TraverseSymlinks::All,
-            verbosity: Verbosity {
-                level: VerbosityLevel::Verbose,
-                groups_only: true,
-            },
-            filter: IfFrom::User(u32::MAX),
+            traverse_symlinks: TraverseSymlinks::None,
+            verbosity: Verbosity::default(),
+            filter: IfFrom::Group(meta.gid()),
             files: Vec::new(),
-            recursive: true,
+            recursive: false,
             preserve_root: false,
             dereference: true,
         };
-        let dir_fd = DirFd::open(root, SymlinkBehavior::Follow).unwrap();
-        let mut ret = 0;
-        let mut ancestors = HashSet::new();
-        executor.safe_traverse_dir::<true>(dir_fd, root, &mut ret, &mut ancestors);
-        assert_eq!(ret, 0);
-        assert!(ancestors.is_empty());
+        assert!(executor.hold(&meta, open()).unwrap().is_some());
+
+        std::fs::rename(temp_dir.path().join("other"), &item).unwrap();
+        assert!(executor.hold(&meta, open()).unwrap().is_none());
+        let pin = dir_fd.pin_at(name, SymlinkBehavior::NoFollow).unwrap();
+        assert!(executor.hold(&entry_meta, pin).unwrap().is_none());
+
+        let meta = std::fs::metadata(&item).unwrap();
+        executor.filter = IfFrom::Group(meta.gid().wrapping_add(1));
+        assert!(executor.hold(&meta, open()).unwrap().is_none());
     }
 
     #[test]

@@ -137,11 +137,15 @@ impl<'a> Output<'a> {
         Self { tx, started: false }
     }
 
-    fn send(&mut self, usage: Usage, depth: usize) -> io::Result<()> {
+    fn send(&mut self, usage: Usage, depth: usize, is_dir: bool) -> io::Result<()> {
         // A printer failure terminates the command, even on the first send.
         self.started = true;
         self.tx
-            .send(Ok(StatPrintInfo { usage, depth }))
+            .send(Ok(StatPrintInfo {
+                usage,
+                depth,
+                is_dir,
+            }))
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "du printer stopped"))
     }
 
@@ -365,7 +369,7 @@ fn traverse_pages(
                 accumulate(&mut directories[parent].usage, &usage);
                 if options.all {
                     output
-                        .send(usage, depth)
+                        .send(usage, depth, false)
                         .map_err(|_| io::Error::from_raw_os_error(libc::EPIPE))?;
                 }
             }
@@ -382,7 +386,7 @@ fn traverse_pages(
         counted.insert(id);
         accumulate(&mut directories[file.parent].usage, &file.usage);
         if options.all {
-            output.send(file.usage, file.depth)?;
+            output.send(file.usage, file.depth, false)?;
         }
     }
     // Discovery always precedes descendants. Reverse reduction therefore emits
@@ -394,7 +398,7 @@ fn traverse_pages(
         if !options.separate_dirs {
             accumulate(&mut directories[child.parent].usage, &child.usage);
         }
-        output.send(child.usage, child.depth)?;
+        output.send(child.usage, child.depth, true)?;
     }
     Ok(directories.pop().unwrap().usage)
 }
@@ -569,7 +573,11 @@ mod tests {
 
         let mut output = Output::new(&tx);
         output
-            .send(usage_from_attrs(root.path(), &attrs, &options).unwrap(), 0)
+            .send(
+                usage_from_attrs(root.path(), &attrs, &options).unwrap(),
+                0,
+                true,
+            )
             .unwrap();
         assert!(matches!(
             output.finish(Err(io::ErrorKind::PermissionDenied.into())),
@@ -579,7 +587,11 @@ mod tests {
 
         let mut output = Output::new(&tx);
         let error = output
-            .send(usage_from_attrs(root.path(), &attrs, &options).unwrap(), 0)
+            .send(
+                usage_from_attrs(root.path(), &attrs, &options).unwrap(),
+                0,
+                true,
+            )
             .unwrap_err();
         assert!(matches!(
             output.finish(Err(error)),

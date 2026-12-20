@@ -152,7 +152,7 @@ impl FileHandling {
     /// Read new data from `path` and print it to stdout
     pub fn tail_file(&mut self, path: &Path, verbose: bool) -> UResult<bool> {
         self.tail_file_with(path, verbose, |chunks| {
-            let mut writer = BufWriter::new(stdout().lock());
+            let mut writer = BufWriter::new(stdout_writer());
             chunks.write(&mut writer)?;
             writer.flush()?;
             Ok(())

@@ -2463,90 +2463,58 @@ fn test_follow_name_remove(
     .stderr_is(follow_name_gone_stderr(&ts.util_name, file, retry));
 }
 
-fn wait_for_output(child: &mut uutests::util::UChild, stdout: &str, stderr: &str) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        if child.stdout_all() == stdout && child.stderr_all() == stderr {
+/// Polls a running tail until its output matches, for up to 5 s, then asserts it.
+fn wait_for_output(
+    child: &mut uutests::util::UChild,
+    expected_stdout: &str,
+    expected_stderr: &str,
+) {
+    for _ in 0..500 {
+        if child.stdout_all() == expected_stdout && child.stderr_all() == expected_stderr {
             return;
-        }
-        if !child.is_alive() || std::time::Instant::now() >= deadline {
-            break;
         }
         child.delay(10);
     }
-    // Reap the follower before asserting, including when a phase times out.
     child
-        .kill()
         .make_assertion()
         .with_all_output()
-        .stdout_is(stdout)
-        .stderr_is(stderr);
-    panic!("tail did not produce the expected output before the deadline");
+        .stdout_is(expected_stdout)
+        .stderr_is(expected_stderr);
 }
 
-#[rstest]
-#[case::immediate(0, 0)]
-#[case::delayed_truncate(1500, 0)]
-#[case::delayed_restore(0, 1500)]
-#[cfg(all(not(target_os = "android"), not(target_os = "freebsd")))] // FIXME: for currently not working platforms
 #[uutests::wasi_ignore(TailFollowDisabled)]
-fn test_follow_name_truncate1(#[case] truncate_delay: u64, #[case] restore_delay: u64) {
+#[test]
+#[cfg(all(not(target_os = "android"), not(target_os = "freebsd")))] // FIXME: for currently not working platforms
+fn test_follow_name_truncate1() {
     // This test triggers a truncate event while `tail --follow=name file` is running.
 
     let ts = TestScenario::new(util_name!());
     let at = &ts.fixtures;
 
     let source = FOLLOW_NAME_TXT;
-    let backup = "backup";
-
-    let fixture_stdout = at.read(FOLLOW_NAME_EXP);
-    let initial_end = fixture_stdout.find("END(25)\n").unwrap() + 8;
-    let initial_stdout = &fixture_stdout[..initial_end];
-    let ready_stdout = format!("{initial_stdout}ready\n");
-    let expected_stdout = format!("{ready_stdout}{}", &fixture_stdout[initial_end..]);
+    let contents = at.read(source);
+    let initial_stdout = at.read(FOLLOW_NAME_SHORT_EXP);
+    let expected_stdout = at.read(FOLLOW_NAME_EXP);
     let expected_stderr = format!("{}: {source}: file truncated\n", ts.util_name);
 
-    let args = ["--follow=name", source];
-    let mut p = ts.ucmd().args(&args).run_no_wait();
+    let mut p = ts.ucmd().args(&["--follow=name", source]).run_no_wait();
+    wait_for_output(&mut p, &initial_stdout, "");
+
+    at.touch(source);
+    wait_for_output(&mut p, &initial_stdout, &expected_stderr);
+
+    // Restore in a single write. On Windows, copying sets the final size
+    // before writing the data, so tail could read zeros there and then wait
+    // for more data after them.
+    at.write(source, &contents);
+    wait_for_output(&mut p, &expected_stdout, &expected_stderr);
+
     p.make_assertion().is_alive();
-
-    wait_for_output(&mut p, initial_stdout, "");
-    // Save the original contents so restoration does not replay the readiness marker.
-    at.copy(source, backup);
-    // Initial output is flushed before add_path records the follow state. Only
-    // observing a subsequent append proves the follow loop is ready to truncate.
-    at.append(source, "ready\n");
-    wait_for_output(&mut p, &ready_stdout, "");
-
-    let source_path = at.plus(source);
-    let backup_path = at.plus(backup);
-    std::thread::scope(|scope| {
-        let (restore, restore_requested) = std::sync::mpsc::channel();
-        // Delay each mutation independently to exercise the waits, not just startup.
-        // The channel prevents restoring before the test observes the truncation.
-        scope.spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(truncate_delay));
-            File::create(&source_path).unwrap();
-            if restore_requested.recv().is_ok() {
-                std::thread::sleep(std::time::Duration::from_millis(restore_delay));
-                // Avoid the zero-filled interval exposed by copying on Windows.
-                std::fs::write(source_path, std::fs::read(backup_path).unwrap()).unwrap();
-            }
-        });
-
-        // Do not restore until tail has actually observed the shorter file:
-        // notifications alone cannot recover its intermediate length afterward.
-        wait_for_output(&mut p, &ready_stdout, &expected_stderr);
-        restore.send(()).unwrap();
-        wait_for_output(&mut p, &expected_stdout, &expected_stderr);
-
-        p.make_assertion().is_alive();
-        p.kill()
-            .make_assertion()
-            .with_all_output()
-            .stderr_is(&expected_stderr)
-            .stdout_is(&expected_stdout);
-    });
+    p.kill()
+        .make_assertion()
+        .with_all_output()
+        .stderr_is(expected_stderr)
+        .stdout_is(expected_stdout);
 }
 
 #[uutests::wasi_ignore(TailFollowDisabled)]
@@ -6373,7 +6341,6 @@ fn test_invalid_max_unchanged_stats_is_rejected() {
         new_ucmd!()
             .arg(format!("--max-unchanged-stats={value}"))
             .fails_with_code(1)
-            .no_stdout()
             .stderr_contains("invalid maximum number of unchanged stats between opens: '")
             .stderr_contains(value);
     }

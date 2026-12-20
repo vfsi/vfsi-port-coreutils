@@ -1170,8 +1170,13 @@ jobs:
         # Use different cache key for each build to avoid conflicts
         key: cat-locale-embedding
     - name: Install prerequisites
-      run: sudo apt-get -y update && sudo apt-get -y install libselinux1-dev
-    - name: Build cat and verify targeted locale embedding
+      run: |
+        sudo rm -vf /etc/apt/sources.list.d/*.list
+        sudo apt-get -y update
+        sudo apt-get -y install libselinux1-dev
+    - name: Build cat with targeted locale embedding
+      run: UUCORE_TARGET_UTIL=cat cargo build -p uu_cat --release
+    - name: Verify cat locale count
       run: |
         locale_file=$(UUCORE_TARGET_UTIL=cat ./util/build-embedded-locales.sh -p uu_cat --release)
         locale_count=$(grep -c '/en-US\.ftl' "$locale_file")
@@ -1195,8 +1200,13 @@ jobs:
         # Use different cache key for each build to avoid conflicts
         key: ls-locale-embedding
     - name: Install prerequisites
-      run: sudo apt-get -y update && sudo apt-get -y install libselinux1-dev
-    - name: Build ls and verify targeted locale embedding
+      run: |
+        sudo rm -vf /etc/apt/sources.list.d/*.list
+        sudo apt-get -y update
+        sudo apt-get -y install libselinux1-dev
+    - name: Build ls with targeted locale embedding
+      run: UUCORE_TARGET_UTIL=ls cargo build -p uu_ls --release
+    - name: Verify ls locale count
       run: |
         locale_file=$(UUCORE_TARGET_UTIL=ls ./util/build-embedded-locales.sh -p uu_ls --release)
         locale_count=$(grep -c '/en-US\.ftl' "$locale_file")
@@ -1220,8 +1230,13 @@ jobs:
         # Use different cache key for each build to avoid conflicts
         key: multicall-locale-embedding
     - name: Install prerequisites
-      run: sudo apt-get -y update && sudo apt-get -y install libselinux1-dev
-    - name: Build multicall binary and verify locale count
+      run: |
+        sudo rm -vf /etc/apt/sources.list.d/*.list
+        sudo apt-get -y update
+        sudo apt-get -y install libselinux1-dev
+    - name: Build multicall binary with all locales
+      run: cargo build --release
+    - name: Verify multicall locale count
       run: |
         locale_file=$(./util/build-embedded-locales.sh --release)
         locale_count=$(grep -c '/en-US\.ftl' "$locale_file")
