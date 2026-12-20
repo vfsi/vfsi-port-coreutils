@@ -1722,11 +1722,14 @@ fn test_preserve_root_literal_root() {
 #[case::preserve_all(&["--no-preserve-root", "--preserve-root=all"])]
 #[case::preserve_again(&["--preserve-root", "--no-preserve-root", "--preserve-root"])]
 fn test_preserve_root_after_no_preserve_root(#[case] args: &[&str]) {
-    new_ucmd!()
-        .arg("-ri")
+    // A protected root exits before reading stdin. Preload the answer so
+    // the test never races that exit by writing to a closed pipe.
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("answer", "n\n");
+    ucmd.arg("-ri")
         .args(args)
         .arg("/")
-        .pipe_in("n\n")
+        .set_stdin(std::fs::File::open(at.plus("answer")).unwrap())
         .fails()
         .stderr_contains("it is dangerous to operate recursively on '/'");
 }
