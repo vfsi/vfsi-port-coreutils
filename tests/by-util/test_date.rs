@@ -1495,7 +1495,7 @@ fn test_date_tz_with_current_relative_time() {
         );
         let expected = Timestamp::from_second(seconds)
             .unwrap()
-            .to_zoned(TimeZone::get(tz).unwrap());
+            .to_zoned_datetime(TimeZone::get(tz).unwrap());
         result.stdout_only(format!("{}\n", expected.strftime(output_format)));
     }
 }
