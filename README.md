@@ -39,7 +39,7 @@ Minimal compatible glibc version is same with ubuntu-latest runner. Use `coreuti
 
 ## VFSI port
 
-The optional dependency uses `vnfs` 0.0.53 from crates.io for mount grouping,
+The optional dependency uses `vnfs` 0.0.54 from crates.io for mount grouping,
 operand mapping and directory traversal.
 
 This branch adds opt-in mounted-NFS acceleration with the `vnfs` feature and

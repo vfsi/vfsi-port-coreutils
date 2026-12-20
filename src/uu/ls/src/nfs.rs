@@ -374,7 +374,7 @@ fn visit_ordered<F: vnfs::Vfsi>(
 mod tests {
     use super::*;
     use std::path::Path;
-    use vnfs::Vfsi;
+    use vnfs::{ScalarExt, Vfsi};
 
     fn dummy_ctx(root: &Path) -> VfContext {
         VfContext {

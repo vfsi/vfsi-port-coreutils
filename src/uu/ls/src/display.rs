@@ -1493,8 +1493,8 @@ fn write_os_str<W: Write>(writer: &mut W, string: &OsStr) -> std::io::Result<()>
 #[cfg(all(test, feature = "vnfs", target_os = "linux"))]
 mod vfsi_size_tests {
     use super::*;
+    use vnfs::ScalarExt;
     use vnfs::directory::Attributes;
-    use vnfs::files::VfsiExt;
     use vnfs::posix::Posix;
 
     #[test]
@@ -1506,7 +1506,7 @@ mod vfsi_size_tests {
             Config::from(&crate::uu_app().get_matches_from(["ls", "-go", "-n"]), None).unwrap();
         assert!(!config.long.owner && !config.long.author && !config.long.group);
         let attrs = fs
-            .attrs_with_options(
+            .attrs_with(
                 "/file",
                 Attributes::MODE | Attributes::SIZE | Attributes::NLINK,
             )
@@ -1535,7 +1535,7 @@ mod vfsi_size_tests {
             (Attributes::MODE, "?"),
             (Attributes::MODE | Attributes::SIZE, "0"),
         ] {
-            let metadata = LsMeta::Vf(fs.attrs_with_options("/empty", fields).unwrap());
+            let metadata = LsMeta::Vf(fs.attrs_with("/empty", fields).unwrap());
             match display_len_or_rdev(&metadata, &config) {
                 SizeOrDeviceId::Size(size) => assert_eq!(size, expected),
                 SizeOrDeviceId::Device(..) => panic!("regular file displayed as device"),

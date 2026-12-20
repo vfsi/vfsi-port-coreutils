@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 
 use vnfs::Result as VfResult;
 use vnfs::directory::{Attributes, DirEntry, DirectoryListing, ListDirOptions};
-use vnfs::files::{Capabilities, CopyOptions, ReadOptions, StreamOptions, Vfsi, VfsiExt};
+use vnfs::files::{
+    Capabilities, CopyOptions, ReadOptions, ScalarExt, StreamOptions, Vfsi, VfsiExt,
+};
 use vnfs::helpers::{PathMapper, ResolvePath};
 use vnfs::nfs::mount::NfsMountSession;
 use vnfs::posix::Posix;
@@ -106,8 +108,8 @@ impl Session {
     ) -> VfResult<Vec<vnfs::directory::Attrs>> {
         let options = vnfs::directory::AttrsOptions::nofollow(fields).require_all();
         match self {
-            Self::Dummy { fs, .. } => fs.attrs_targets_with_options(paths, options),
-            Self::Nfs { session, .. } => session.fs().attrs_targets_with_options(paths, options),
+            Self::Dummy { fs, .. } => fs.vattrs_with(paths, options),
+            Self::Nfs { session, .. } => session.fs().vattrs_with(paths, options),
         }
         .map_err(vnfs::error::IndexedError::into_cause)
     }
@@ -120,8 +122,8 @@ impl Session {
     pub fn read_dir(&self, path: &Path, fields: Attributes) -> VfResult<Vec<DirEntry>> {
         let options = Self::listing_options(fields);
         match self {
-            Self::Dummy { fs, .. } => fs.list_with_options(path, options),
-            Self::Nfs { session, .. } => session.fs().list_with_options(path, options),
+            Self::Dummy { fs, .. } => fs.list_with(path, options),
+            Self::Nfs { session, .. } => session.fs().list_with(path, options),
         }
     }
 
@@ -132,8 +134,8 @@ impl Session {
     ) -> vnfs::VecResult<DirectoryListing> {
         let options = Self::listing_options(fields);
         match self {
-            Self::Dummy { fs, .. } => fs.list_dirs_each(dirs, options),
-            Self::Nfs { session, .. } => session.fs().list_dirs_each(dirs, options),
+            Self::Dummy { fs, .. } => fs.vlist_each(dirs, options),
+            Self::Nfs { session, .. } => session.fs().vlist_each(dirs, options),
         }
     }
 
@@ -142,8 +144,8 @@ impl Session {
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
         let options = ReadOptions::new().with_max_total_bytes(limit);
         match self {
-            Self::Dummy { fs, .. } => fs.read_files_with_options(paths, options),
-            Self::Nfs { session, .. } => session.fs().read_files_with_options(paths, options),
+            Self::Dummy { fs, .. } => fs.vread_with(paths, options),
+            Self::Nfs { session, .. } => session.fs().vread_with(paths, options),
         }
         .map_err(vnfs::error::IndexedError::into_cause)
     }
@@ -195,7 +197,7 @@ impl Session {
         };
         capabilities
             .contains(Capabilities::SERVER_COPY)
-            .then(|| session.fs().vcopy(pairs, CopyOptions::default()))
+            .then(|| session.fs().vcopy_each(pairs, CopyOptions::default()))
     }
 }
 

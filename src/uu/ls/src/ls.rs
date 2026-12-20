@@ -2173,8 +2173,8 @@ mod shared_order_tests {
 mod vfsi_output_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use vnfs::ScalarExt;
     use vnfs::directory::Attributes;
-    use vnfs::files::VfsiExt;
 
     #[test]
     fn streaming_output_preserves_standard_full_metadata() {
@@ -2183,11 +2183,7 @@ mod vfsi_output_tests {
         fs::write(&path, b"fixture").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
         let fs = vnfs::posix::Posix::new(root.path()).unwrap();
-        let attrs = fs
-            .list_with_options("/", Attributes::MODE)
-            .unwrap()
-            .pop()
-            .unwrap();
+        let attrs = fs.list_with("/", Attributes::MODE).unwrap().pop().unwrap();
         assert_eq!(attrs.attrs().len(), None);
         let matches = uu_app().get_matches_from(["ls"]);
         let config = Config::from(&matches, None).unwrap();

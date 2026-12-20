@@ -874,7 +874,7 @@ mod tests {
 mod vfsi_colors {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use vnfs::files::VfsiExt;
+    use vnfs::ScalarExt;
     #[test]
     fn sparse_vector_metadata_matches_native_color_classification() {
         let root = tempfile::tempdir().unwrap();
@@ -890,7 +890,7 @@ mod vfsi_colors {
         let _socket = std::os::unix::net::UnixListener::bind(root.path().join("socket")).unwrap();
         let fs = vnfs::posix::Posix::new(root.path()).unwrap();
         let entries = fs
-            .list_with_options(
+            .list_with(
                 "/",
                 vnfs::directory::Attributes::MODE | vnfs::directory::Attributes::NLINK,
             )

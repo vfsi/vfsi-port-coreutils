@@ -34,7 +34,7 @@ use vnfs::directory::{
     Attributes, Attrs as Metadata, AttrsOptions, DirectoryListing, FileType as VfType,
     ListDirControl, TraversalCompletion,
 };
-use vnfs::files::{Vfsi, VfsiExt};
+use vnfs::files::{ScalarExt, Vfsi, VfsiExt};
 #[cfg(test)]
 use vnfs::posix::Posix;
 
@@ -170,7 +170,7 @@ fn traverse<F: Vfsi>(
 ) -> io::Result<Usage> {
     let masks = attr_mask(options);
     let root_attrs = backend
-        .attrs_with_options(vroot, AttrsOptions::nofollow(masks))
+        .attrs_with(vroot, AttrsOptions::nofollow(masks))
         .map_err(io::Error::other)?;
 
     let root_id = root_attrs.fs_obj_id().ok_or_else(|| {
@@ -497,7 +497,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("empty"), b"").unwrap();
         let fs = Posix::new(root.path()).unwrap();
-        let partial = fs.attrs_with_options("/empty", Attributes::MODE).unwrap();
+        let partial = fs.attrs_with("/empty", Attributes::MODE).unwrap();
         assert_eq!(
             usage_from_attrs(Path::new("empty"), &partial, &options())
                 .err()
@@ -505,9 +505,7 @@ mod tests {
                 .kind(),
             io::ErrorKind::Unsupported
         );
-        let full = fs
-            .attrs_with_options("/empty", attr_mask(&options()))
-            .unwrap();
+        let full = fs.attrs_with("/empty", attr_mask(&options())).unwrap();
         assert_eq!(
             usage_from_attrs(Path::new("empty"), &full, &options())
                 .unwrap()
@@ -556,7 +554,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let fs = Posix::new(root.path()).unwrap();
         let options = options();
-        let attrs = fs.attrs_with_options("/", attr_mask(&options)).unwrap();
+        let attrs = fs.attrs_with("/", attr_mask(&options)).unwrap();
         let (tx, rx) = mpsc::channel();
         let mut output = Output::new(&tx);
         let result = traverse_pages(
@@ -729,10 +727,8 @@ mod tests {
                 std::fs::hard_link(dir.path().join("source"), dir.path().join("extra")).unwrap();
             }
             let fs = Posix::new(dir.path()).unwrap();
-            let root = fs.attrs_with_options("/", attr_mask(&options())).unwrap();
-            let first = fs
-                .attrs_with_options("/source", attr_mask(&options()))
-                .unwrap();
+            let root = fs.attrs_with("/", attr_mask(&options())).unwrap();
+            let first = fs.attrs_with("/source", attr_mask(&options())).unwrap();
             if second_links > first_links {
                 std::fs::hard_link(dir.path().join("source"), dir.path().join("extra")).unwrap();
             } else if second_links < first_links {
@@ -740,7 +736,7 @@ mod tests {
             }
             std::fs::rename(dir.path().join("source"), dir.path().join("destination")).unwrap();
             let second = fs
-                .attrs_with_options("/destination", attr_mask(&options()))
+                .attrs_with("/destination", attr_mask(&options()))
                 .unwrap();
             assert_eq!(first.file_id(), second.file_id());
             assert_eq!(first.nlink(), Some(first_links));
@@ -816,9 +812,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("b")).unwrap();
         std::fs::hard_link(dir.path().join("a/file"), dir.path().join("b/alias")).unwrap();
         let fs = Posix::new(dir.path()).unwrap();
-        let attrs = fs
-            .attrs_with_options("/a/file", attr_mask(&options()))
-            .unwrap();
+        let attrs = fs.attrs_with("/a/file", attr_mask(&options())).unwrap();
         let identity = file_info(&attrs).unwrap();
         assert_eq!(Some(identity.fs_id()), attrs.fs_id());
         assert_eq!(
