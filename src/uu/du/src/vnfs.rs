@@ -108,23 +108,11 @@ pub struct Context {
     session: Option<Session>,
 }
 
-fn file_info(attrs: &Metadata) -> Option<FsObjId> {
-    attrs.fs_obj_id()
-}
-
-fn max_time(a: Option<SystemTime>, b: Option<SystemTime>) -> Option<SystemTime> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, None) => a,
-        (None, b) => b,
-    }
-}
-
 fn accumulate(total: &mut Usage, usage: &Usage) {
     total.size += usage.size;
     total.blocks += usage.blocks;
     total.inodes += usage.inodes;
-    total.latest_time = max_time(total.latest_time, usage.latest_time);
+    total.latest_time = total.latest_time.max(usage.latest_time);
 }
 
 struct Output<'a> {
@@ -304,7 +292,7 @@ fn traverse_pages(
                 .map_err(|_| io::Error::from_raw_os_error(libc::ENOTSUP))?;
             if attrs.is_dir() {
                 if !options.count_links
-                    && let Some(id) = file_info(&attrs)
+                    && let Some(id) = attrs.fs_obj_id()
                 {
                     if counted.contains(&id) {
                         pruned.push(path);
@@ -328,20 +316,21 @@ fn traverse_pages(
                 });
             } else {
                 if !options.count_links
-                    && let Some(info) = file_info(&attrs)
+                    && let Some(info) = attrs.fs_obj_id()
                 {
                     // A move can expose the same single-link inode in
                     // a later page. Link counts may also change between
                     // observations: immediate and deferred ownership
                     // must never count the same identity independently.
-                    if counted.contains(&info) {
-                        continue;
-                    }
                     if attrs.nlink() != Some(1) || linked.contains_key(&info) {
+                        if counted.contains(&info) {
+                            continue;
+                        }
                         // Discovery is batched, but hard-link attribution
                         // follows the original DFS. Retain only linked files;
                         // ordinary one-link files are consumed immediately.
-                        let mut order = vec![position];
+                        let mut order = Vec::with_capacity(depth);
+                        order.push(position);
                         let mut ancestor = parent;
                         while ancestor != 0 {
                             order.push(directories[ancestor].position);
@@ -364,7 +353,9 @@ fn traverse_pages(
                         }
                         continue;
                     }
-                    counted.insert(info);
+                    if !counted.insert(info) {
+                        continue;
+                    }
                 }
                 accumulate(&mut directories[parent].usage, &usage);
                 if options.all {
@@ -813,7 +804,7 @@ mod tests {
         std::fs::hard_link(dir.path().join("a/file"), dir.path().join("b/alias")).unwrap();
         let fs = Posix::new(dir.path()).unwrap();
         let attrs = fs.attrs_with("/a/file", attr_mask(&options())).unwrap();
-        let identity = file_info(&attrs).unwrap();
+        let identity = attrs.fs_obj_id().unwrap();
         assert_eq!(Some(identity.fs_id()), attrs.fs_id());
         assert_eq!(
             identity.fs_id(),
