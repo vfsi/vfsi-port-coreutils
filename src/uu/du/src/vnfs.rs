@@ -233,8 +233,8 @@ fn traverse_pages(
     output: &mut Output<'_>,
     counted: &mut HashSet<FsObjId>,
     visit: impl FnOnce(
-        &mut dyn FnMut(usize, DirectoryListing) -> vnfs::Result<ListDirControl>,
-    ) -> vnfs::Result<Vec<TraversalCompletion>>,
+        &mut dyn FnMut(usize, DirectoryListing) -> io::Result<ListDirControl>,
+    ) -> io::Result<Vec<TraversalCompletion>>,
 ) -> io::Result<Usage> {
     // Admission and accounting are separate: the native recursive pager may
     // batch approved siblings, but never lists excluded child directories.

@@ -105,7 +105,7 @@ fn server_copy_enabled() -> bool {
 
 // Only a proven unsubmitted input permits another copy method. A definite
 // failure can include partial effects; an uncertain failure can still be live.
-fn server_copy_completed(outcome: vnfs::OpResult<()>) -> Result<bool, io::Error> {
+fn server_copy_completed(outcome: vnfs::OpResult<()>) -> io::Result<bool> {
     match outcome {
         Ok(()) => Ok(true),
         Err(error) if error.state() == vnfs::error::FailureState::NotAttempted => Ok(false),
@@ -116,7 +116,7 @@ fn server_copy_completed(outcome: vnfs::OpResult<()>) -> Result<bool, io::Error>
 fn retain_server_copies(
     prepared: &mut HashMap<PathBuf, PreparedCopy>,
     plans: Vec<(PathBuf, PreparedCopy)>,
-    outcomes: vnfs::VecResult<()>,
+    outcomes: io::Result<Vec<vnfs::OpResult<()>>>,
 ) -> io::Result<bool> {
     // An outer rejection guarantees that no input COPY was dispatched.
     let Ok(outcomes) = outcomes else {
@@ -361,7 +361,7 @@ fn prefetch_regular_files(
     sources: &[impl AsRef<Path>],
     budget: usize,
     max_file_bytes: usize,
-) -> vnfs::Result<HashMap<PathBuf, Vec<u8>>> {
+) -> io::Result<HashMap<PathBuf, Vec<u8>>> {
     use vnfs::directory::Attributes;
     // No-follow metadata admits only real regular files. Symlinks retain cp's
     // ordinary follow policy and are handled by its existing singular path.

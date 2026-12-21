@@ -5,9 +5,9 @@
 
 //! Shared VFSI operations for Linux NFS mounts.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
-use vnfs::Result as VfResult;
 use vnfs::directory::{Attributes, DirEntry, DirectoryListing, ListDirOptions};
 use vnfs::files::{
     Capabilities, CopyOptions, ReadOptions, ScalarExt, StreamOptions, Vfsi, VfsiExt,
@@ -65,7 +65,7 @@ pub enum Session {
 }
 
 impl Session {
-    pub fn open(root: &NfsMount) -> std::io::Result<Self> {
+    pub fn open(root: &NfsMount) -> io::Result<Self> {
         match selected() {
             Some(Implementation::Dummy) => Ok(Self::Dummy {
                 fs: Posix::new(root.local_path())?,
@@ -78,8 +78,8 @@ impl Session {
                     copy_capabilities: std::cell::OnceCell::new(),
                 })
             }
-            None => Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
+            None => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
                 "VNFS_IMPL disabled",
             )),
         }
@@ -105,7 +105,7 @@ impl Session {
         &self,
         paths: &[PathBuf],
         fields: Attributes,
-    ) -> VfResult<Vec<vnfs::directory::Attrs>> {
+    ) -> io::Result<Vec<vnfs::directory::Attrs>> {
         let options = vnfs::directory::AttrsOptions::nofollow(fields).require_all();
         match self {
             Self::Dummy { fs, .. } => fs.vattrs_with(paths, options),
@@ -119,7 +119,7 @@ impl Session {
         ListDirOptions::from(fields).with_required_fields(fields - Attributes::NAMED_ATTR)
     }
 
-    pub fn read_dir(&self, path: &Path, fields: Attributes) -> VfResult<Vec<DirEntry>> {
+    pub fn read_dir(&self, path: &Path, fields: Attributes) -> io::Result<Vec<DirEntry>> {
         let options = Self::listing_options(fields);
         match self {
             Self::Dummy { fs, .. } => fs.list_with(path, options),
@@ -131,7 +131,7 @@ impl Session {
         &self,
         dirs: &[P],
         fields: Attributes,
-    ) -> vnfs::VecResult<DirectoryListing> {
+    ) -> io::Result<Vec<vnfs::OpResult<DirectoryListing>>> {
         let options = Self::listing_options(fields);
         match self {
             Self::Dummy { fs, .. } => fs.vlist_each(dirs, options),
@@ -139,9 +139,9 @@ impl Session {
         }
     }
 
-    pub fn read_files(&self, paths: &[PathBuf], limit: usize) -> VfResult<Vec<Vec<u8>>> {
+    pub fn read_files(&self, paths: &[PathBuf], limit: usize) -> io::Result<Vec<Vec<u8>>> {
         let limit = std::num::NonZeroUsize::new(limit)
-            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
         let options = ReadOptions::new().with_max_total_bytes(limit);
         match self {
             Self::Dummy { fs, .. } => fs.vread_with(paths, options),
@@ -149,7 +149,7 @@ impl Session {
         }
         .map_err(vnfs::error::IndexedError::into_cause)
     }
-    pub fn copy_to_writer(&self, path: &Path, writer: &mut impl std::io::Write) -> VfResult<u64> {
+    pub fn copy_to_writer(&self, path: &Path, writer: &mut impl io::Write) -> io::Result<u64> {
         match self {
             Self::Dummy { fs, .. } => {
                 vnfs::helpers::copy_to_writer(fs, path, writer, StreamOptions::default())
@@ -160,12 +160,12 @@ impl Session {
         }
     }
     /// Copy into caller-admitted writers; destination policy stays with the utility.
-    pub fn copy_to_writers<W: std::io::Write>(
+    pub fn copy_to_writers<W: io::Write>(
         &self,
         paths: &[PathBuf],
         writers: &mut [W],
         options: vnfs::helpers::WriterCopyOptions,
-    ) -> VfResult<Vec<u64>> {
+    ) -> io::Result<Vec<u64>> {
         match self {
             Self::Dummy { fs, .. } => vnfs::helpers::copy_to_writers(fs, paths, writers, options),
             Self::Nfs { session, .. } => {
@@ -177,7 +177,10 @@ impl Session {
     /// None means server COPY was not submitted and another method may be used.
     /// An outer rejection means no COPY input was dispatched. Inner failures
     /// retain each input's certainty; Failed/Unknown do not authorize replay.
-    pub fn try_server_copy(&self, pairs: &[(PathBuf, PathBuf)]) -> Option<vnfs::VecResult<()>> {
+    pub fn try_server_copy(
+        &self,
+        pairs: &[(PathBuf, PathBuf)],
+    ) -> Option<io::Result<Vec<vnfs::OpResult<()>>>> {
         let Self::Nfs {
             session,
             copy_capabilities,
@@ -230,7 +233,7 @@ mod tests {
                 .read_dir(dirs[1], Attributes::MODE)
                 .unwrap_err()
                 .kind(),
-            std::io::ErrorKind::NotFound
+            io::ErrorKind::NotFound
         );
         assert_eq!(listings.len(), dirs.len());
         for index in [0, 2, 3] {
@@ -238,7 +241,7 @@ mod tests {
         }
         assert_eq!(
             listings[1].as_ref().unwrap_err().cause().kind(),
-            std::io::ErrorKind::NotFound
+            io::ErrorKind::NotFound
         );
         assert!(listings[2].as_ref().unwrap().entries.is_empty());
         let first = &listings[0].as_ref().unwrap().entries;
