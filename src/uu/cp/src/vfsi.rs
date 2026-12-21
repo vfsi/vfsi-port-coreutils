@@ -384,7 +384,7 @@ fn prefetch_regular_files(
             continue;
         }
         remaining -= size;
-        selected.push(source.as_ref().to_owned());
+        selected.push(source.as_ref());
         operands.push(path);
     }
     if selected.len() < 2 {
@@ -397,7 +397,7 @@ fn prefetch_regular_files(
             "cp: invalid read count",
         ));
     }
-    Ok(selected.into_iter().zip(data).collect())
+    Ok(selected.into_iter().map(Path::to_owned).zip(data).collect())
 }
 
 fn readable_regular_file(path: &Path) -> bool {
