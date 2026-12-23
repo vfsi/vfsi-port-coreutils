@@ -583,18 +583,23 @@ fn stream_source_paths(backend: &Backend, sources: &[PathBuf]) -> Option<Vec<Pat
 }
 
 fn plain_stream_options(options: &super::Options) -> bool {
+    plain_options(options)
+        && !options.recursive
+        && options.dereference(true)
+        && options.reflink_mode == super::ReflinkMode::Never
+}
+
+fn plain_options(options: &super::Options) -> bool {
     use super::{BackupMode, ClobberMode, CopyMode, OverwriteMode, ReflinkMode, SparseMode};
     options.copy_mode == CopyMode::Copy
         && options.update == super::UpdateMode::All
         && options.overwrite == OverwriteMode::Clobber(ClobberMode::Standard)
         && options.backup == BackupMode::None
         && options.attributes == super::Attributes::NONE
-        && options.reflink_mode == ReflinkMode::Never
+        && options.reflink_mode != ReflinkMode::Always
         && options.sparse_mode != SparseMode::Always
-        && options.dereference(true)
         && !options.attributes_only
         && !options.parents
-        && !options.recursive
         && !options.no_target_dir
         && !options.one_file_system
         && !options.copy_contents
@@ -688,6 +693,9 @@ fn copy_stream_entries(
     // operand loop, including processing earlier readable and later operands.
     (attempted || result.is_ok()).then_some(result)
 }
+
+#[cfg(vnfs_tree)]
+pub(super) mod tree;
 
 #[cfg(test)]
 mod tests {

@@ -1502,6 +1502,11 @@ pub fn copy(sources: &[PathBuf], target: &Path, options: &Options) -> CopyResult
         return Err(translate!("cp-error-with-parents-dest-must-be-dir").into());
     }
 
+    #[cfg(all(vnfs_tree, feature = "vnfs", target_os = "linux"))]
+    if let Some(result) = vfsi::tree::try_tree(sources, target, options) {
+        return result.map_err(|e| CpError::IoErrContext(e, "VFSI tree copy".into()));
+    }
+
     #[cfg(all(feature = "vnfs", target_os = "linux"))]
     if let Some(result) = vfsi::try_round_robin(sources, target, options) {
         return result.map_err(|e| CpError::IoErrContext(e, "VFSI round-robin copy".into()));
