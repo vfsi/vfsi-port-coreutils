@@ -44,24 +44,30 @@
 
 ## Experimental recursive NFS copy on Linux
 
-For a stable source and a new destination directory on the same NFSv4.2
-mount, plain `cp -R` can batch directory discovery, file copies, link
-creation and final permissions. This requires the development version of
-vnfs with `TreeBuildMode`, link entries and metadata support. The regular
-`vnfs` build still works with the pinned release. To try the development
-path in a disposable checkout with a local vnfs repository:
+Plain `cp -R` can batch directory discovery, file copies, link creation and
+final permissions on a single NFSv4.2 mount with server-side COPY. The
+experimental path requires a development checkout of vnfs with
+`TreeBuildMode::MergeOverwrite`. The normal build uses the pinned release.
 
 ```sh
 RUSTFLAGS="--cfg vnfs_tree" cargo build --release -p uu_cp --features vnfs \
   --config "patch.crates-io.vnfs.path='$HOME/vnfs/crates/vnfs'"
-VNFS_IMPL=nfs VNFS_CP_TREE=1 VNFS_PROFILE=1 target/release/cp -R source new-directory
+export VNFS_IMPL=nfs VNFS_CP_TREE=1 VNFS_PROFILE=1
+target/release/cp -R source new-directory
+target/release/cp -R docs images existing-directory/
+target/release/cp -Rn docs existing-directory/
 ```
 
-Look for `cp_vfsi_method=tree` in the profile. Use a trusted, quiescent
-namespace with ordinary Unix permissions. The direct client has a separate
-cache from the kernel. Default ACLs and concurrent changes can affect results.
-The planner accepts up to 100,000 entries, depth 128 and 64 MiB of paths.
-The port opens source files in batches to check readability before creating
-output. Existing destinations, archive mode, special files, sparse files
-detected in automatic mode and unsupported options stay on the normal path. After the build
-starts, failures may leave partial output and the copy is never replayed.
+Look for `cp_vfsi_method=tree` in the profile. An existing directory receives
+one subtree per source basename. Independent sources share a single build.
+Regular files are overwritten in place, preserving permissions and hard
+links. With `-n`, existing regular files are skipped. Unrelated entries remain.
+
+Use a trusted, stable namespace with ordinary Unix permissions. The direct
+client and kernel have separate caches. Default ACLs and concurrent changes
+can affect results. The planner checks source readability before writing
+and limits each side to 100,000 entries, depth 128 and 64 MiB of paths.
+Duplicate output names, overlapping inputs and outputs, link conflicts,
+special files, sparse files detected in automatic mode, archive mode and
+unsupported options use the normal copy path. Once the build starts, errors
+can leave partial files and the copy is never replayed.

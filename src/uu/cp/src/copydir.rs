@@ -120,7 +120,7 @@ struct Context<'a> {
 }
 
 // True if the path ends with a "." or ".." component (e.g. ".", "dir/.", "..", "dir/../").
-fn ends_with_dot_component(path: &Path) -> bool {
+pub(crate) fn ends_with_dot_component(path: &Path) -> bool {
     let mut bytes = path.as_os_str().as_encoded_bytes();
     while let [rest @ .., b'/' | b'\\'] = bytes {
         bytes = rest;

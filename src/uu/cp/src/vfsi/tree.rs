@@ -3,49 +3,73 @@
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
-//! Opt-in direct copy of a stable tree to a new directory on one NFSv4.2 mount.
+//! Opt-in recursive copies of independent, stable trees on one NFSv4.2 mount.
 use super::{Backend, ResolvePath, plain_options};
-use crate::{Options, SparseMode};
+use crate::{Options, OverwriteMode, SparseMode};
 use std::{
+    collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
 };
 use vnfs::directory::{
-    Attributes, Permissions, SetAttrs, TreeBuildMode, TreeEntry, TreeOptions, WalkControl,
-    WalkOptions,
+    Attributes, Attrs, AttrsOptions, Permissions, SetAttrs, TreeBuildMode, TreeEntry, TreeOptions,
+    WalkControl, WalkOptions,
 };
 use vnfs::files::{Capabilities, Vfsi, VfsiExt};
+
+const MAX_ENTRIES: usize = 100_000;
+const MAX_PATH_BYTES: usize = 64 << 20;
+const MAX_DEPTH: usize = 128;
 
 pub(crate) fn try_tree(
     sources: &[PathBuf],
     target: &Path,
     options: &Options,
 ) -> Option<io::Result<()>> {
-    let [source] = sources else { return None };
     if !options.recursive
-        || !plain_options(options)
+        || !plain_options(options, true)
         || options.dereference(true)
         || options.target_dir.is_some()
         || !uucore::vnfs::is_enabled()
         || std::env::var("VNFS_CP_TREE").as_deref() != Ok("1")
-        || !source.symlink_metadata().ok()?.is_dir()
-        || target.symlink_metadata().err()?.kind() != io::ErrorKind::NotFound
     {
         return None;
     }
-    let mount = uucore::vnfs::nfs_mount_root(source)?;
-    // NFSv4.1 would transfer the data one file at a time through the
-    // client. Keep the existing recursive path on these mounts.
-    if mount.minor_version() != 2
-        || !mount.same_mount(&uucore::vnfs::nfs_mount(super::stream_parent(target))?)
-    {
+    let mount = uucore::vnfs::nfs_mount_root(sources.first()?)?;
+    if mount.minor_version() != 2 {
+        return None;
+    }
+    let parent = match target.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && sources.len() == 1 => false,
+        _ => return None,
+    };
+    let anchor = if parent {
+        target
+    } else {
+        super::stream_parent(target)
+    };
+    if !mount.same_mount(&uucore::vnfs::nfs_mount(anchor)?) {
         return None;
     }
     let backend = Backend::open(&mount).ok()?;
-    let from = backend.paths().map(source, ResolvePath::Follow).ok()?;
-    let to = backend.paths().map(target, ResolvePath::NoFollow).ok()?;
-    if to.starts_with(&from) {
-        return None;
+    let to = backend
+        .paths()
+        .map(
+            target,
+            if parent {
+                ResolvePath::Follow
+            } else {
+                ResolvePath::NoFollow
+            },
+        )
+        .ok()?;
+    let mut roots = Vec::new();
+    for source in sources {
+        if !plain_directory(source) || !mount.same_mount(&uucore::vnfs::nfs_mount(source)?) {
+            return None;
+        }
+        roots.push(backend.paths().map(source, ResolvePath::Follow).ok()?);
     }
     let Backend::Nfs { session, .. } = backend else {
         return None;
@@ -54,84 +78,274 @@ pub(crate) fn try_tree(
     if !fs.capabilities().ok()?.contains(Capabilities::SERVER_COPY) {
         return None;
     }
-    copy_tree(fs, &from, &to, options.sparse_mode)
+    copy_trees(
+        fs,
+        &roots,
+        &to,
+        parent,
+        options.sparse_mode,
+        options.overwrite == OverwriteMode::NoClobber,
+    )
 }
 
-fn copy_tree(
+fn plain_directory(source: &Path) -> bool {
+    // A trailing slash makes lstat follow a final symlink. Canonicalizing
+    // link/ would then choose the referent's basename under an existing parent.
+    !crate::copydir::ends_with_dot_component(source)
+        && source.file_name().is_some()
+        && source
+            .components()
+            .as_path()
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir())
+}
+
+fn walk_options(fields: Attributes) -> WalkOptions {
+    WalkOptions::tree()
+        .with_include_root(true)
+        .with_fields(fields)
+        .with_follow_root_links(false)
+        .with_max_entries(MAX_ENTRIES)
+        .with_max_path_bytes(MAX_PATH_BYTES)
+}
+
+struct DestinationPlan {
+    root: PathBuf,
+    prefixes: Vec<PathBuf>,
+    existing: HashMap<PathBuf, Attrs>,
+    mode: TreeBuildMode,
+}
+
+// Resolve every root and inspect all collisions before creating any output.
+// A missing single root still uses Fresh even when its parent already exists.
+fn plan_destinations(
+    fs: &impl Vfsi,
+    sources: &[PathBuf],
+    target: &Path,
+    parent: bool,
+    skip: bool,
+) -> Option<DestinationPlan> {
+    if sources.is_empty() || (!parent && sources.len() != 1) || sources.len() > MAX_ENTRIES {
+        return None;
+    }
+    let mut names = HashSet::new();
+    let mut destinations = Vec::with_capacity(sources.len());
+    for source in sources {
+        let dest = if parent {
+            target.join(source.file_name()?)
+        } else {
+            target.to_owned()
+        };
+        if !names.insert(dest.clone()) {
+            return None;
+        }
+        destinations.push(dest);
+    }
+    // Check both directions across all mappings, including a source under
+    // a different operand's output. Inputs have already been canonicalized.
+    let inputs = sources.iter().map(PathBuf::as_path).collect::<HashSet<_>>();
+    if destinations
+        .iter()
+        .any(|d| d.ancestors().any(|p| inputs.contains(p)))
+        || sources
+            .iter()
+            .any(|s| s.ancestors().any(|p| names.contains(p)))
+    {
+        return None;
+    }
+    let mut existing = HashMap::new();
+    let mut remaining = MAX_PATH_BYTES;
+    let mut prefixes = Vec::new();
+    let attrs = fs
+        .vattrs_each(&destinations, AttrsOptions::nofollow(Attributes::MODE))
+        .ok()?;
+    if attrs.len() != destinations.len() {
+        return None;
+    }
+    for (dest, result) in destinations.iter().zip(attrs) {
+        let prefix = if sources.len() == 1 {
+            PathBuf::new()
+        } else {
+            PathBuf::from(dest.file_name()?)
+        };
+        match result {
+            Err(e)
+                if e.state() == vnfs::error::FailureState::Failed
+                    && e.cause().kind() == io::ErrorKind::NotFound =>
+            {
+                ()
+            }
+            Ok(a) if parent && a.is_dir() => {
+                let done = fs
+                    .walk(dest, walk_options(Attributes::stat()), |event| {
+                        let name = prefix.join(event.relative_path());
+                        if existing.len() >= MAX_ENTRIES || event.depth > MAX_DEPTH {
+                            return Err(io::ErrorKind::Unsupported.into());
+                        }
+                        remaining = remaining
+                            .checked_sub(name.as_os_str().len())
+                            .ok_or(io::ErrorKind::Unsupported)?;
+                        existing.insert(name, event.entry.attrs().clone());
+                        Ok(WalkControl::Continue)
+                    })
+                    .ok()?;
+                if !matches!(done, vnfs::directory::TraversalCompletion::Complete) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        prefixes.push(prefix);
+    }
+    let single = sources.len() == 1;
+    let mode = if single && existing.is_empty() {
+        TreeBuildMode::Fresh
+    } else if skip {
+        TreeBuildMode::MergeSkip
+    } else if existing.is_empty() {
+        TreeBuildMode::MergeStrict
+    } else {
+        TreeBuildMode::MergeOverwrite
+    };
+    Some(DestinationPlan {
+        root: if single {
+            destinations.pop()?
+        } else {
+            target.to_owned()
+        },
+        prefixes,
+        existing,
+        mode,
+    })
+}
+
+fn identity(attrs: &Attrs) -> io::Result<(u128, u64)> {
+    attrs
+        .fs_id()
+        .zip(attrs.file_id())
+        .ok_or(io::ErrorKind::Unsupported.into())
+}
+
+fn copy_trees(
     fs: &impl VfsiExt,
-    from: &Path,
-    to: &Path,
+    sources: &[PathBuf],
+    target: &Path,
+    parent: bool,
     sparse: SparseMode,
+    skip: bool,
 ) -> Option<io::Result<()>> {
-    const MAX_ENTRIES: usize = 100_000;
-    const MAX_PATH_BYTES: usize = 64 << 20;
-    const MAX_DEPTH: usize = 128;
+    let DestinationPlan {
+        root: root_path,
+        prefixes,
+        existing: old,
+        mode,
+    } = plan_destinations(fs, sources, target, parent, skip)?;
     let mask = uucore::mode::get_umask();
     let mut entries = Vec::new();
     let mut copies = Vec::new();
     let mut links = Vec::new();
     let mut root = None;
     let mut path_budget = MAX_PATH_BYTES;
-    let fields = Attributes::MODE | Attributes::SIZE | Attributes::BLOCKS;
-    let walk = WalkOptions::tree()
-        .with_include_root(true)
-        .with_fields(fields)
-        .with_follow_root_links(false)
-        .with_max_entries(MAX_ENTRIES)
-        .with_max_path_bytes(MAX_PATH_BYTES);
-    // Discovery and eligibility checks have no output effects. Refuse entries
-    // that need cp's special handling before creating the destination.
-    let completion = fs
-        .walk(from, walk, |event| {
-            let a = event.entry.attrs();
-            let rel = event.relative_path();
-            path_budget = path_budget
-                .checked_sub(rel.as_os_str().len())
-                .ok_or(io::ErrorKind::Unsupported)?;
-            let unsupported = || io::Error::from(io::ErrorKind::Unsupported);
-            if event.depth > MAX_DEPTH {
-                return Err(unsupported());
-            }
-            if a.is_symlink() && event.depth > 0 {
-                links.push((rel.to_owned(), event.entry.path().to_owned()));
-                return Ok(WalkControl::Continue);
-            }
-            let mode = a.mode().ok_or_else(unsupported)?;
-            if mode & 0o7000 != 0 {
-                return Err(unsupported());
-            }
-            let attrs = SetAttrs::new().permissions(Permissions::from_mode(mode & 0o777 & !mask));
-            if event.depth == 0 && a.is_dir() {
-                root = Some(attrs);
-            } else if a.is_dir() {
-                entries.push(TreeEntry::dir(rel).with_attrs(attrs));
-            } else if a.is_file()
-                && (sparse == SparseMode::Never
-                    || a.blocks().ok_or_else(unsupported)?
-                        >= a.len().ok_or_else(unsupported)?.div_ceil(512))
-            {
-                copies.push((rel.to_owned(), event.entry.path().to_owned(), attrs));
-            } else {
-                return Err(unsupported());
-            }
-            Ok(WalkControl::Continue)
-        })
-        .ok()?;
-    if !matches!(completion, vnfs::directory::TraversalCompletion::Complete) {
+    let mut source_ids = HashSet::new();
+    let mut overwritten = HashSet::new();
+    let mut count = 0;
+    let mut fields = Attributes::MODE | Attributes::SIZE | Attributes::BLOCKS;
+    if !old.is_empty() {
+        fields |= Attributes::identity();
+    }
+    for (from, prefix) in sources.iter().zip(prefixes) {
+        let completion = fs
+            .walk(from, walk_options(fields), |event| {
+                let unsupported = || io::Error::from(io::ErrorKind::Unsupported);
+                let a = event.entry.attrs();
+                let rel = if event.depth == 0 {
+                    prefix.clone()
+                } else {
+                    prefix.join(event.relative_path())
+                };
+                let existing = old.get(&rel);
+                count += 1;
+                path_budget = path_budget
+                    .checked_sub(rel.as_os_str().len())
+                    .ok_or_else(unsupported)?;
+                if count > MAX_ENTRIES || rel.components().count() > MAX_DEPTH {
+                    return Err(unsupported());
+                }
+                if event.depth == 0 && !a.is_dir() {
+                    return Err(unsupported());
+                }
+                if a.is_symlink() && existing.is_none() {
+                    links.push((rel, event.entry.path().to_owned()));
+                    return Ok(WalkControl::Continue);
+                }
+                let mode = a.mode().ok_or_else(unsupported)?;
+                if mode & 0o7000 != 0 {
+                    return Err(unsupported());
+                }
+                let attrs =
+                    SetAttrs::new().permissions(Permissions::from_mode(mode & 0o777 & !mask));
+                if a.is_dir() {
+                    if let Some(prior) = existing {
+                        if !prior.is_dir() {
+                            return Err(unsupported());
+                        }
+                    } else if rel.as_os_str().is_empty() {
+                        root = Some(attrs);
+                    } else {
+                        entries.push(TreeEntry::dir(rel).with_attrs(attrs));
+                    }
+                } else if a.is_file()
+                    && (sparse == SparseMode::Never
+                        || a.blocks().ok_or_else(unsupported)?
+                            >= a.len().ok_or_else(unsupported)?.div_ceil(512))
+                {
+                    if !old.is_empty() {
+                        source_ids.insert(identity(a)?);
+                    }
+                    if let Some(prior) = existing {
+                        if !prior.is_file()
+                            || prior.mode().ok_or_else(unsupported)? & 0o7000 != 0
+                            || !overwritten.insert(identity(prior)?)
+                        {
+                            return Err(unsupported());
+                        }
+                        if skip {
+                            return Ok(WalkControl::Continue);
+                        }
+                    }
+                    copies.push((
+                        rel,
+                        event.entry.path().to_owned(),
+                        existing.is_none().then_some(attrs),
+                    ));
+                } else {
+                    return Err(unsupported());
+                }
+                Ok(WalkControl::Continue)
+            })
+            .ok()?;
+        if !matches!(completion, vnfs::directory::TraversalCompletion::Complete) {
+            return None;
+        }
+    }
+    if !source_ids.is_disjoint(&overwritten) {
         return None;
     }
-    // READDIR can list files we cannot open. A Fresh build reserves
-    // output names before copying, so decline before creating empty files.
+    // READDIR can list files we cannot open. Check readability before
+    // creating directories or changing any existing destination.
     for batch in copies.chunks(128) {
         let paths = batch.iter().map(|(_, src, _)| src).collect::<Vec<_>>();
         let files = fs.vopen(&paths).ok()?;
         fs.vclose(files).ok()?;
     }
-    entries.extend(
-        copies
-            .into_iter()
-            .map(|(name, src, attrs)| TreeEntry::copy(name, src).with_attrs(attrs)),
-    );
+    entries.extend(copies.into_iter().map(|(name, src, attrs)| {
+        let entry = TreeEntry::copy(name, src);
+        if let Some(attrs) = attrs {
+            entry.with_attrs(attrs)
+        } else {
+            entry
+        }
+    }));
     for batch in links.chunks(128) {
         let paths = batch.iter().map(|(_, src)| src).collect::<Vec<_>>();
         let targets = fs.vread_link(&paths).ok()?;
@@ -143,19 +357,21 @@ fn copy_tree(
             entries.push(TreeEntry::symlink(name, target));
         }
     }
-    let opts = TreeOptions::new()
-        .with_mode(TreeBuildMode::Fresh)
-        .with_root_attrs(root?)
+    let mut opts = TreeOptions::new()
+        .with_mode(mode)
         .with_max_bytes(u64::MAX)
         .with_max_path_bytes(MAX_PATH_BYTES)
         .with_max_entries(MAX_ENTRIES)
         .with_max_depth(MAX_DEPTH);
+    if let Some(attrs) = root {
+        opts = opts.with_root_attrs(attrs);
+    }
     if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
         eprintln!("[profile] cp_vfsi_method=tree entries={}", entries.len());
     }
     // Never replay a partially executed build.
     Some(
-        fs.build_tree_with(to, entries, opts)
+        fs.build_tree_with(root_path, entries, opts)
             .map_err(vnfs::error::IndexedError::into_cause),
     )
 }
@@ -170,6 +386,129 @@ mod tests {
             net::UnixListener,
         },
     };
+    fn copy_tree(
+        fs: &impl VfsiExt,
+        from: &Path,
+        to: &Path,
+        sparse: SparseMode,
+    ) -> Option<io::Result<()>> {
+        copy_trees(fs, &[from.to_owned()], to, false, sparse, false)
+    }
+    #[test]
+    fn source_basename_survives_trailing_separators() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("real")).unwrap();
+        symlink("real", root.join("alias")).unwrap();
+        assert!(plain_directory(&root.join("real/")));
+        for name in ["alias", "alias//", "real/.", "real/.."] {
+            assert!(!plain_directory(&root.join(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn existing_parent_and_multiple_independent_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = vnfs::posix::Posix::new(dir.path()).unwrap();
+        for name in ["one", "two", "three", "dest"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+            fs::write(dir.path().join(name).join("data"), name).unwrap();
+        }
+        for group in [vec!["one".into()], vec!["two".into(), "three".into()]] {
+            copy_trees(
+                &client,
+                &group,
+                Path::new("dest"),
+                true,
+                SparseMode::Auto,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        }
+        for name in ["one", "two", "three"] {
+            assert_eq!(
+                fs::read_to_string(dir.path().join("dest").join(name).join("data")).unwrap(),
+                name
+            );
+        }
+        assert_eq!(fs::read(dir.path().join("dest/data")).unwrap(), b"dest");
+    }
+
+    #[test]
+    fn merge_preserves_existing_modes_and_hard_links() {
+        use std::os::unix::fs::MetadataExt;
+        for skip in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let client = vnfs::posix::Posix::new(dir.path()).unwrap();
+            let source = dir.path().join("src");
+            let target = dir.path().join("dest/src");
+            fs::create_dir_all(&target).unwrap();
+            fs::create_dir(&source).unwrap();
+            fs::write(source.join("data"), b"new").unwrap();
+            fs::write(source.join("extra"), b"added").unwrap();
+            let file = target.join("data");
+            fs::write(&file, b"old contents").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+            let alias = dir.path().join("alias");
+            fs::hard_link(&file, &alias).unwrap();
+            copy_trees(
+                &client,
+                &["src".into()],
+                Path::new("dest"),
+                true,
+                SparseMode::Auto,
+                skip,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                fs::read_to_string(&alias).unwrap(),
+                if skip { "old contents" } else { "new" }
+            );
+            assert_eq!(
+                file.metadata().unwrap().ino(),
+                alias.metadata().unwrap().ino()
+            );
+            assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
+            assert_eq!(target.metadata().unwrap().mode() & 0o777, 0o700);
+            assert_eq!(fs::read(target.join("extra")).unwrap(), b"added");
+        }
+    }
+
+    #[test]
+    fn unsafe_merges_fall_back_before_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = vnfs::posix::Posix::new(dir.path()).unwrap();
+        for name in ["a/src", "b/src", "dest/src"] {
+            fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        fs::write(dir.path().join("a/src/data"), b"source").unwrap();
+        fs::write(dir.path().join("a/src/new"), b"new").unwrap();
+        let dest = dir.path().join("dest/src");
+        let plan = |sources: &[PathBuf], target: &str| {
+            copy_trees(
+                &client,
+                sources,
+                Path::new(target),
+                true,
+                SparseMode::Auto,
+                false,
+            )
+        };
+        assert!(plan(&["a/src".into(), "b/src".into()], "dest").is_none());
+        assert!(plan(&["a/src".into()], "a/src").is_none());
+        let file = dest.join("data");
+        symlink("../../a/src/data", &file).unwrap();
+        assert!(plan(&["a/src".into()], "dest").is_none());
+        fs::remove_file(&file).unwrap();
+        fs::hard_link(dir.path().join("a/src/data"), &file).unwrap();
+        assert!(plan(&["a/src".into()], "dest").is_none());
+        assert!(!dest.join("new").exists());
+        assert_eq!(fs::read(file).unwrap(), b"source");
+    }
+
     #[test]
     fn fresh_tree_preserves_names_links_and_modes() {
         let dir = tempfile::tempdir().unwrap();
@@ -179,8 +518,8 @@ mod tests {
         fs::write(src.join("a:b"), b"body").unwrap();
         fs::set_permissions(src.join("a:b"), fs::Permissions::from_mode(0o751)).unwrap();
         symlink("../missing", src.join("dangling")).unwrap();
-        let copy = || copy_tree(&fs, Path::new("src"), Path::new("dst"), SparseMode::Auto).unwrap();
-        copy().unwrap();
+        let copy = || copy_tree(&fs, Path::new("src"), Path::new("dst"), SparseMode::Auto);
+        copy().unwrap().unwrap();
         let dst = dir.path().join("dst");
         assert_eq!(fs::read(dst.join("a:b")).unwrap(), b"body");
         assert_eq!(
@@ -192,7 +531,8 @@ mod tests {
             fs::read_link(dst.join("dangling")).unwrap(),
             Path::new("../missing")
         );
-        assert!(copy().is_err());
+        assert!(copy().is_none());
+        assert_eq!(fs::read(dst.join("a:b")).unwrap(), b"body");
     }
     #[test]
     fn unreadable_source_falls_back_before_creation() {
