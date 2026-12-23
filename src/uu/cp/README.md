@@ -52,22 +52,39 @@ experimental path requires a development checkout of vnfs with
 ```sh
 RUSTFLAGS="--cfg vnfs_tree" cargo build --release -p uu_cp --features vnfs \
   --config "patch.crates-io.vnfs.path='$HOME/vnfs/crates/vnfs'"
-export VNFS_IMPL=nfs VNFS_CP_TREE=1 VNFS_PROFILE=1
+export VNFS_IMPL=nfs VNFS_PROFILE=1
 target/release/cp -R source new-directory
 target/release/cp -R docs images existing-directory/
 target/release/cp -Rn docs existing-directory/
+target/release/cp -R -t existing-directory/ docs images
+target/release/cp -RT --preserve=mode,timestamps source exact-target
+target/release/cp -R --preserve=links source new-copy
 ```
 
-Look for `cp_vfsi_method=tree` in the profile. An existing directory receives
-one subtree per source basename. Independent sources share a single build.
-Regular files are overwritten in place, preserving permissions and hard
-links. With `-n`, existing regular files are skipped. Unrelated entries remain.
+This build selects TreeBuilder automatically with `VNFS_IMPL=nfs`. Look for
+`cp_vfsi_method=tree` in the profile. Set `VNFS_CP_TREE=0` to disable it.
+
+An existing directory receives one subtree per basename, including with `-t`.
+With `-T`, the destination itself becomes the root. Independent sources share
+one build. By default, existing regular files retain permissions and hard
+links during overwrite. With `-n` they are skipped. Unrelated entries remain.
+
+- `--preserve=mode` copies ordinary Unix permissions without applying the
+  process umask. Detected source ACLs use the regular copy path.
+- `--preserve=timestamps` copies access and modification times. Directory
+  times are applied after the children. Symlinks use the regular path.
+- `--preserve=links` copies a regular file once and recreates its hard links
+  across source directories. This requires new output subtrees and hard-link
+  support. Existing subtrees, `-n` and symlinks use the regular path.
+
+These attributes can be combined. Requests for ownership, extended attributes
+or security contexts, including `-p` and `-a`, use the regular path.
 
 Use a trusted, stable namespace with ordinary Unix permissions. The direct
 client and kernel have separate caches. Default ACLs and concurrent changes
 can affect results. The planner checks source readability before writing
 and limits each side to 100,000 entries, depth 128 and 64 MiB of paths.
 Duplicate output names, overlapping inputs and outputs, link conflicts,
-special files, sparse files detected in automatic mode, archive mode and
+special files, sparse files detected in automatic mode and
 unsupported options use the normal copy path. Once the build starts, errors
 can leave partial files and the copy is never replayed.
