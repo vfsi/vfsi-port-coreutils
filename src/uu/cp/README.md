@@ -52,7 +52,7 @@ experimental path requires a development checkout of vnfs with
 ```sh
 RUSTFLAGS="--cfg vnfs_tree" cargo build --release -p uu_cp --features vnfs \
   --config "patch.crates-io.vnfs.path='$HOME/vnfs/crates/vnfs'"
-export VNFS_IMPL=nfs VNFS_PROFILE=1
+export VNFS_IMPL=nfs VNFS_CP_TREE=1 VNFS_PROFILE=1
 target/release/cp -R source new-directory
 target/release/cp -R docs images existing-directory/
 target/release/cp -Rn docs existing-directory/
@@ -61,7 +61,7 @@ target/release/cp -RT --preserve=mode,timestamps source exact-target
 target/release/cp -R --preserve=links source new-copy
 ```
 
-This build selects TreeBuilder automatically with `VNFS_IMPL=nfs`. Look for
+TreeBuilder requires both `VNFS_IMPL=nfs` and `VNFS_CP_TREE=1`. Look for
 `cp_vfsi_method=tree` in the profile. Set `VNFS_CP_TREE=0` to disable it.
 
 An existing directory receives one subtree per basename, including with `-t`.
@@ -83,7 +83,12 @@ or security contexts, including `-p` and `-a`, use the regular path.
 Use a trusted, stable namespace with ordinary Unix permissions. The direct
 client and kernel have separate caches. Default ACLs and concurrent changes
 can affect results. The planner checks source readability before writing
-and limits each side to 100,000 entries, depth 128 and 64 MiB of paths.
+and allows up to 100,000 source files and links. Each side is limited to
+116,384 entries including directories, depth 128 and 64 MiB of paths.
+The dedicated NFS session rejects symlink expansion during path recovery
+and allows 30 seconds per RPC.
+This cannot prevent replacement by another directory or hard link. Do not
+enable it when other writers can change the source or destination namespace.
 Duplicate output names, overlapping inputs and outputs, link conflicts,
 special files, sparse files detected in automatic mode and
 unsupported options use the normal copy path. Once the build starts, errors

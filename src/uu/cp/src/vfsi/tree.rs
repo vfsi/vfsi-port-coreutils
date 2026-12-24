@@ -4,7 +4,7 @@
 // file that was distributed with this source code.
 
 //! Recursive copies of independent, stable trees on one NFSv4.2 mount.
-use super::{Backend, PathMapper, ResolvePath, plain_options};
+use super::{PathMapper, ResolvePath, plain_options};
 use crate::{ClobberMode, Options, OverwriteMode, Preserve, SparseMode};
 use std::{
     collections::{HashMap, HashSet},
@@ -17,9 +17,29 @@ use vnfs::directory::{
 };
 use vnfs::files::{Capabilities, Vfsi, VfsiExt};
 
-const MAX_ENTRIES: usize = 100_000;
+// Count directory scaffolding separately so a full file budget fits even
+// when the source has many subdirectories. Both scans remain bounded.
+const MAX_FILES: usize = 100_000;
+const MAX_ENTRIES: usize = MAX_FILES + 16_384;
 const MAX_PATH_BYTES: usize = 64 << 20;
 const MAX_DEPTH: usize = 128;
+
+#[derive(Default)]
+struct PlanBudget {
+    files: usize,
+    entries: usize,
+}
+
+impl PlanBudget {
+    fn admit(&mut self, directory: bool) -> io::Result<()> {
+        if self.entries >= MAX_ENTRIES || (!directory && self.files >= MAX_FILES) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        self.entries += 1;
+        self.files += usize::from(!directory);
+        Ok(())
+    }
+}
 
 #[derive(Default, Clone, Copy)]
 struct Policy<'a> {
@@ -91,8 +111,8 @@ pub(crate) fn try_tree(
         || !plain_options(options)
         || options.dereference(true)
         || !Policy::supported(options)
-        || !uucore::vnfs::is_enabled()
-        || std::env::var_os("VNFS_CP_TREE").is_some_and(|v| v != "1")
+        || std::env::var("VNFS_IMPL").as_deref() != Ok("nfs")
+        || std::env::var("VNFS_CP_TREE").as_deref() != Ok("1")
     {
         return None;
     }
@@ -130,9 +150,16 @@ pub(crate) fn try_tree(
             return None;
         }
     }
-    let Backend::Nfs { session, .. } = Backend::open(&mount).ok()? else {
-        return None;
-    };
+    // Never recover a rejected parent lookup by following a substituted
+    // symlink. Allow slow server-side COPY and metadata operations more
+    // time on this dedicated connection, without replaying mutations.
+    let session = mount
+        .builder()
+        .ok()?
+        .reject_symlink_traversal(true)
+        .request_timeout(std::time::Duration::from_secs(30))
+        .connect_session()
+        .ok()?;
     let policy = Policy::from_options(options, session.paths());
     let to = session
         .map(
@@ -333,7 +360,7 @@ fn copy_trees(
     let mut path_budget = MAX_PATH_BYTES;
     let mut source_ids = HashSet::new();
     let mut overwritten = HashSet::new();
-    let mut count = 0;
+    let mut budget = PlanBudget::default();
     let mut fields = Attributes::MODE;
     if sparse != SparseMode::Never {
         fields |= Attributes::SIZE | Attributes::BLOCKS;
@@ -355,11 +382,11 @@ fn copy_trees(
                     prefix.join(event.relative_path())
                 };
                 let existing = old.get(&rel);
-                count += 1;
+                budget.admit(a.is_dir())?;
                 path_budget = path_budget
                     .checked_sub(rel.as_os_str().len())
                     .ok_or_else(unsupported)?;
-                if count > MAX_ENTRIES || rel.components().count() > MAX_DEPTH {
+                if rel.components().count() > MAX_DEPTH {
                     return Err(unsupported());
                 }
                 if event.depth == 0 && !a.is_dir() {
