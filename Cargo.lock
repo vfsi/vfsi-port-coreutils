@@ -1910,9 +1910,9 @@ dependencies = [
 
 [[package]]
 name = "nfsv41-sys"
-version = "0.1.29"
+version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92630d4ec16650a6f8848e540469f14adeda6257a350fab3c3333b10e3aa5841"
+checksum = "243ddb38d33ae9df6bc37d24af9e6e79bb66603923880085f59e879f8d0b38ee"
 dependencies = [
  "bindgen",
  "cc",
@@ -4612,9 +4612,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vfsi-core"
-version = "0.8.6"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ea0caf9568f459336bc13330acd7bb67cd1293c94930470c5e6fb6897540250"
+checksum = "dd52461252e779b8683f7a3d4a5cf83d1d4a655db074743ca610f355f57515f0"
 dependencies = [
  "bitflags",
  "libc",
@@ -4622,9 +4622,9 @@ dependencies = [
 
 [[package]]
 name = "vfsi-nfs"
-version = "0.8.6"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1eea5a3f4707c312e964f778e45786dfffd170f50e3e508b0509b4ab035e872c"
+checksum = "d0c9fc52f15e6a9c1de18abd62419d63e8f55fc84daa414da82f29e773ed9a7f"
 dependencies = [
  "bitfields",
  "libc",
@@ -4636,9 +4636,9 @@ dependencies = [
 
 [[package]]
 name = "vfsi-posix"
-version = "0.8.6"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84415bc6aeb3d51b6f9a4027f8f4f2699d4d6cc5282fb95bad27c95c13c3e63e"
+checksum = "0352957c3b6ea35bc9f73ede0ca69a4472ccd1b3ab641324e02d1bbe425c2c4d"
 dependencies = [
  "libc",
  "vfsi-core",
@@ -4647,9 +4647,9 @@ dependencies = [
 
 [[package]]
 name = "vfsi-sync"
-version = "0.8.6"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0091f46657f41001b1edf67dfefdc9a48cb7546a2603972875b97db7c0a3bdc"
+checksum = "e3c70e3acaa6b38e1871e40565f80118f88f9c08a71c1a6e82a922bf024d3255"
 dependencies = [
  "libc",
  "vfsi-core",
@@ -4657,9 +4657,9 @@ dependencies = [
 
 [[package]]
 name = "vnfs"
-version = "0.0.57"
+version = "0.0.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa2c6a9e986a478f8a365ef93cdbf3481cbe32d61f480908fdf54c84d62e677a"
+checksum = "7fe33eaa1b4f2fb7bff886fa36356817009ca572cde0cff55ccf3f4ce021c32f"
 dependencies = [
  "bitfields",
  "libc",
