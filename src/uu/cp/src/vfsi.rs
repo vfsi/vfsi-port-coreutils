@@ -92,13 +92,19 @@ thread_local! {
     static CTX: RefCell<Option<Context>> = const { RefCell::new(None) };
 }
 
-fn make_context(mount: Mount) -> io::Result<Context> {
-    let backend = uucore::vnfs::open(&mount)?;
-    Ok(Context {
-        backend,
-        prefetched: HashMap::new(),
-        prepared_copies: HashMap::new(),
-    })
+// Open the new mount before changing the slot. Cached bytes belong to the
+// command across mounts, while staged copies are bound to their session.
+fn context_for<'a>(slot: &'a mut Option<Context>, mount: &Mount) -> io::Result<&'a mut Context> {
+    if slot.as_ref().is_none_or(|ctx| !ctx.backend.matches(mount)) {
+        let backend = uucore::vnfs::open(mount)?;
+        let prefetched = slot.take().map(|ctx| ctx.prefetched).unwrap_or_default();
+        *slot = Some(Context {
+            backend,
+            prefetched,
+            prepared_copies: HashMap::new(),
+        });
+    }
+    Ok(slot.as_mut().expect("VFSI context initialized"))
 }
 
 fn configured_batch_bytes() -> Option<u64> {
@@ -208,16 +214,9 @@ fn prepare_server_copy_batch(
 
     CTX.with(|slot| {
         let mut slot = slot.borrow_mut();
-        if slot
-            .as_ref()
-            .is_none_or(|ctx| !ctx.backend.matches(&target_mount))
-        {
-            let Ok(context) = make_context(target_mount) else {
-                return Ok(false);
-            };
-            *slot = Some(context);
-        }
-        let ctx = slot.as_mut().expect("VFSI context initialized");
+        let Ok(ctx) = context_for(&mut slot, &target_mount) else {
+            return Ok(false);
+        };
         let Some(outcomes) = ctx.backend.try_stage_copy(&pairs) else {
             return Ok(false);
         };
@@ -309,10 +308,7 @@ pub fn prepare_batch(
         }
         let result = CTX.with(|slot| {
             let mut slot = slot.borrow_mut();
-            if slot.as_ref().is_none_or(|ctx| !ctx.backend.matches(&mount)) {
-                *slot = Some(make_context(mount)?);
-            }
-            let ctx = slot.as_ref().expect("initialized above");
+            let ctx = context_for(&mut slot, &mount)?;
             prefetch_into(
                 &ctx.backend,
                 &selected,
@@ -459,20 +455,9 @@ pub fn try_copy(source: &Path, dest: &Path, source_size: u64) -> io::Result<Opti
     };
     CTX.with(|slot| {
         let mut slot = slot.borrow_mut();
-        if slot
-            .as_ref()
-            .is_none_or(|ctx| !ctx.backend.matches(&source_mount))
-        {
-            let Ok(mut context) = make_context(source_mount.clone()) else {
-                return Ok(None);
-            };
-            // Cached bytes belong to the command, including other mounts.
-            if let Some(old) = slot.as_mut() {
-                context.prefetched = std::mem::take(&mut old.prefetched);
-            }
-            *slot = Some(context);
-        }
-        let ctx = slot.as_mut().expect("VFSI context initialized");
+        let Ok(ctx) = context_for(&mut slot, &source_mount) else {
+            return Ok(None);
+        };
         let Ok(source_path) = ctx.backend.paths().map(source, ResolvePath::Follow) else {
             return Ok(None);
         };
