@@ -418,7 +418,7 @@ fn copy_trees(
     if !source_ids.is_disjoint(&overwritten) {
         return None;
     }
-    if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
+    if uucore::vnfs::profiling() {
         eprintln!("[profile] cp_vfsi_method=tree entries={entries}");
     }
     // Never replay a partially executed build.

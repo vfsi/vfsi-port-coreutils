@@ -17,6 +17,18 @@ pub fn is_enabled() -> bool {
     Backend::from_env().is_some()
 }
 
+/// Enable diagnostic messages only on explicit request.
+pub fn profiling() -> bool {
+    std::env::var("VNFS_PROFILE").as_deref() == Ok("1")
+}
+
+/// Emit process-wide counters at the command's reporting boundary.
+pub fn print_stats() {
+    if std::env::var("VNFS_STATS").as_deref() == Ok("1") {
+        eprint!("{}", vnfs::diagnostics::take_and_reset());
+    }
+}
+
 /// Find the longest NFS mount (if any) that contains `path`.
 ///
 /// The path is canonicalized first so that relative operands and symlinked
@@ -34,5 +46,8 @@ pub fn nfs_mount_root(path: &Path) -> Option<NfsMount> {
 
 /// Bind a discovered mount to the transport chosen by this command.
 pub fn open(mount: &NfsMount) -> io::Result<Session> {
-    Session::open(mount, Backend::from_env().ok_or(io::ErrorKind::Unsupported)?)
+    Session::open(
+        mount,
+        Backend::from_env().ok_or(io::ErrorKind::Unsupported)?,
+    )
 }

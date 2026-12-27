@@ -20,7 +20,7 @@ use uucore::vnfs::NfsMount;
 use uucore::vnfs::Session as Backend;
 
 use vnfs::directory::{Attributes, DirEntry};
-use vnfs::files::{ScalarExt,VfsiExt};
+use vnfs::files::{ScalarExt, VfsiExt};
 use vnfs::helpers::{PathMapper, ResolvePath};
 #[cfg(test)]
 use vnfs::posix::Posix;
@@ -88,9 +88,7 @@ struct VfContext {
 
 impl Drop for VfContext {
     fn drop(&mut self) {
-        if std::env::var("VNFS_STATS").as_deref() == Ok("1") {
-            eprint!("{}", vnfs::diagnostics::take_and_reset());
-        }
+        uucore::vnfs::print_stats();
     }
 }
 
@@ -104,10 +102,10 @@ fn context_for<'a>(
     mount: &NfsMount,
 ) -> io::Result<&'a mut VfContext> {
     if slot.as_ref().is_none_or(|ctx| !ctx.backend.matches(mount)) {
-        let start = std::time::Instant::now();
+        let start = uucore::vnfs::profiling().then(std::time::Instant::now);
         let backend = uucore::vnfs::open(mount)?;
         *slot = Some(VfContext { backend });
-        if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
+        if let Some(start) = start {
             eprintln!(
                 "[profile] connect_ms={:.1}",
                 start.elapsed().as_secs_f64() * 1000.0
@@ -218,7 +216,7 @@ pub(crate) fn try_visit_walk_vf(
             return Ok(WalkOutcome::Fallback);
         };
 
-        let t0 = std::time::Instant::now();
+        let t0 = uucore::vnfs::profiling().then(std::time::Instant::now);
         let outcome = vnfs::with_mount!(ctx.backend, |fs| visit_ordered(
             fs,
             ctx.backend.paths(),
@@ -226,7 +224,7 @@ pub(crate) fn try_visit_walk_vf(
             config,
             &mut callback
         ))?;
-        if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
+        if let Some(t0) = t0 {
             eprintln!(
                 "[profile] walk_ms={:.1}",
                 t0.elapsed().as_secs_f64() * 1000.0

@@ -221,7 +221,7 @@ fn prepare_server_copy_batch(
             return Ok(false);
         };
         let copied = retain_server_copies(&mut ctx.prepared_copies, plans, outcomes)?;
-        if copied && std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
+        if copied && uucore::vnfs::profiling() {
             eprintln!(
                 "[profile] cp_vfsi_batched_server_copies={}",
                 ctx.prepared_copies.len()
@@ -322,7 +322,7 @@ pub fn prepare_batch(
         }
     }
     if !cached.is_empty() {
-        if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
+        if uucore::vnfs::profiling() {
             eprintln!(
                 "[profile] cp_prefetch_files={} cp_prefetch_bytes={}",
                 cached.len(),
@@ -436,13 +436,13 @@ pub fn try_copy(source: &Path, dest: &Path, source_size: u64) -> io::Result<Opti
                 std::fs::remove_file(temp).map_err(|e| vnfs::error::OpError::unknown(e, None))
             })
             .map_err(vnfs::error::OpError::into_cause)?;
-        if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
+        if uucore::vnfs::profiling() {
             eprintln!("[profile] cp_vfsi_method=batched_server_copy");
         }
         return Ok(Some("vfsi-batched-server-copy"));
     }
     if source_size > MAX_PREFETCH_FILE_BYTES as u64 && configured_batch_bytes().is_none() {
-        if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") && nfs_mount(source).is_some() {
+        if uucore::vnfs::profiling() && nfs_mount(source).is_some() {
             eprintln!("[profile] cp_vfsi_method=kernel_large");
         }
         return Ok(None);
@@ -462,7 +462,7 @@ pub fn try_copy(source: &Path, dest: &Path, source_size: u64) -> io::Result<Opti
             return Ok(None);
         };
         if copy_to_destination(&ctx.backend, &source_path, dest)? {
-            if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
+            if uucore::vnfs::profiling() {
                 eprintln!("[profile] cp_vfsi_method=client_read");
             }
             Ok(Some("vfsi-client-read"))
@@ -605,7 +605,7 @@ fn copy_stream_entries(
             Ok(())
         },
     );
-    if result.is_ok() && std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
+    if result.is_ok() && uucore::vnfs::profiling() {
         eprintln!(
             "[profile] cp_vfsi_method=round_robin cp_stream_files={} cp_stream_bytes={budget}",
             paths.len()

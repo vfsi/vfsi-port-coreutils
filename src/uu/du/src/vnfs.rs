@@ -395,21 +395,13 @@ pub fn try_du(
         &mut output,
         &mut counted
     ));
-    print_stats();
-    if std::env::var("VNFS_PROFILE").as_deref() == Ok("1")
+    uucore::vnfs::print_stats();
+    if uucore::vnfs::profiling()
         && let Err(error) = &result
     {
         eprintln!("[vnfs] traversal failed: {error}");
     }
     output.finish(result)
-}
-
-/// Emit process-wide compound/RPC counts when `VNFS_STATS=1`.
-fn print_stats() {
-    if std::env::var("VNFS_STATS").as_deref() != Ok("1") {
-        return;
-    }
-    eprint!("{}", vnfs::diagnostics::take_and_reset());
 }
 
 #[cfg(test)]

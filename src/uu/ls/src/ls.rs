@@ -1514,7 +1514,7 @@ fn list_recursive_vf<O: LsOutput>(
     pos: usize,
     files_is_empty: bool,
 ) -> UResult<bool> {
-    let t0 = std::time::Instant::now();
+    let t0 = uucore::vnfs::profiling().then(std::time::Instant::now);
     let mut entries = Vec::new();
     let mut i = 0usize;
     let outcome = nfs::try_visit_walk_vf(root.path(), config, |w| {
@@ -1536,7 +1536,7 @@ fn list_recursive_vf<O: LsOutput>(
             &mut LsReadDir::from_vf(w.entries),
         )?;
         write_directory_entries(&entries, config, output)?;
-        if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") && i < 3 {
+        if let Some(t0) = t0.filter(|_| i < 3) {
             eprintln!(
                 "[profile]   dir{i} {} entries={entry_count} sofar_ms={:.1}",
                 path.display(),
@@ -1546,7 +1546,7 @@ fn list_recursive_vf<O: LsOutput>(
         i += 1;
         Ok(())
     })?;
-    if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
+    if let Some(t0) = t0 {
         eprintln!(
             "[profile] render_ms={:.1}",
             t0.elapsed().as_secs_f64() * 1000.0
