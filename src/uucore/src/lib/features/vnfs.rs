@@ -12,17 +12,9 @@ use vnfs::mounted::Backend;
 pub use vnfs::mounted::MountSession as Session;
 pub use vnfs::nfs::mount::NfsMount;
 
-fn selected() -> Option<Backend> {
-    match std::env::var("VNFS_IMPL").as_deref() {
-        Ok("local" | "dummy") => Some(Backend::Local),
-        Ok("nfs") => Some(Backend::Nfs),
-        _ => None,
-    }
-}
-
 /// Only explicitly selected backends should trigger mount discovery.
 pub fn is_enabled() -> bool {
-    selected().is_some()
+    Backend::from_env().is_some()
 }
 
 /// Find the longest NFS mount (if any) that contains `path`.
@@ -42,5 +34,5 @@ pub fn nfs_mount_root(path: &Path) -> Option<NfsMount> {
 
 /// Bind a discovered mount to the transport chosen by this command.
 pub fn open(mount: &NfsMount) -> io::Result<Session> {
-    Session::open(mount, selected().ok_or(io::ErrorKind::Unsupported)?)
+    Session::open(mount, Backend::from_env().ok_or(io::ErrorKind::Unsupported)?)
 }
