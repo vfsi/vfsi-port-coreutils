@@ -51,6 +51,7 @@ pub use uucore::vnfs::is_enabled;
 pub fn supports(options: &TraversalOptions, operands: usize) -> bool {
     matches!(options.dereference, Deref::None)
         && !options.one_file_system
+        && !matches!(options.time, Some(MetadataTimeField::Birth))
         && (operands == 1 || options.count_links)
         && !options.all
         && (!options.verbose || options.excludes.is_empty())
@@ -72,7 +73,7 @@ fn entry_time(metadata: &Metadata, field: MetadataTimeField) -> Option<SystemTim
         MetadataTimeField::Modification => metadata.modified(),
         MetadataTimeField::Access => metadata.accessed(),
         MetadataTimeField::Change => metadata.changed(),
-        // NFS has no creation timestamp.
+        // The VFSI metadata projection has no creation timestamp.
         MetadataTimeField::Birth => None,
     }
 }
@@ -461,6 +462,15 @@ mod tests {
             !supports(&options, 1),
             "filesystem identity is not available"
         );
+    }
+
+    #[test]
+    fn creation_time_requires_native_metadata() {
+        let mut options = options();
+        options.time = Some(MetadataTimeField::Birth);
+        assert!(!supports(&options, 1));
+        options.time = Some(MetadataTimeField::Modification);
+        assert!(supports(&options, 1));
     }
 
     #[test]
