@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 use vnfs::directory::{Attributes, DirEntry, DirectoryListing, ListDirOptions};
 use vnfs::files::{
-    Capabilities, CopyOptions, ReadOptions, ScalarExt, StreamOptions, Vfsi, VfsiExt,
+    Capabilities, CopyOptions, PrefetchOptions, PrefetchedFile, ScalarExt, StreamOptions, Vfsi,
+    VfsiExt,
 };
 use vnfs::helpers::{PathMapper, ResolvePath};
 use vnfs::nfs::mount::NfsMountSession;
@@ -114,15 +115,6 @@ impl Session {
         }
     }
 
-    pub fn attrs_nofollow_each(
-        &self,
-        paths: &[PathBuf],
-        fields: Attributes,
-    ) -> vnfs::EachResult<vnfs::directory::Attrs> {
-        let options = vnfs::directory::AttrsOptions::nofollow(fields).require_all();
-        with_backend!(self, fs, fs.vattrs_each(paths, options))
-    }
-
     fn listing_options(fields: Attributes) -> ListDirOptions {
         // Named attributes are optional even when requested.
         ListDirOptions::from(fields).with_required_fields(fields - Attributes::NAMED_ATTR)
@@ -142,12 +134,14 @@ impl Session {
         with_backend!(self, fs, fs.vlist_each(dirs, options))
     }
 
-    pub fn read_files_each(&self, paths: &[PathBuf], limit: usize) -> vnfs::EachResult<Vec<u8>> {
-        let limit = std::num::NonZeroUsize::new(limit)
-            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-        let options = ReadOptions::new().with_max_total_bytes(limit);
-        with_backend!(self, fs, fs.vread_each_with(paths, options))
+    pub fn prefetch(
+        &self,
+        paths: &[PathBuf],
+        options: PrefetchOptions,
+    ) -> vnfs::EachResult<PrefetchedFile> {
+        with_backend!(self, fs, fs.vprefetch(paths, options))
     }
+
     pub fn copy_to_writer(&self, path: &Path, writer: &mut impl io::Write) -> io::Result<u64> {
         with_backend!(
             self,

@@ -351,56 +351,20 @@ fn prefetch_regular_files(
     budget: usize,
     max_file_bytes: usize,
 ) -> io::Result<HashMap<PathBuf, Vec<u8>>> {
-    use vnfs::directory::Attributes;
-    // No-follow metadata admits only real regular files. Symlinks retain cp's
-    // ordinary follow policy and are handled by its existing singular path.
-    let paths = backend
-        .paths()
-        .map_many(sources, ResolvePath::NoFollow)
-        .map_err(vnfs::error::IndexedError::into_cause)?;
-    let attrs = backend.attrs_nofollow_each(&paths, Attributes::MODE | Attributes::SIZE)?;
-    let mut remaining = budget;
-    let mut selected = Vec::new();
-    let mut operands = Vec::new();
-    for ((source, path), attrs) in sources.iter().zip(paths).zip(attrs) {
-        // Let cp diagnose failed operands in order without losing eligible siblings.
-        let Ok(attrs) = attrs else { continue };
-        if !attrs.is_file() {
-            continue;
-        }
-        let Some(size) = attrs.len().and_then(|size| usize::try_from(size).ok()) else {
-            continue;
-        };
-        if size > max_file_bytes || size > remaining {
-            continue;
-        }
-        remaining -= size;
-        selected.push(source.as_ref());
-        operands.push(path);
-    }
-    if selected.len() < 2 {
-        return Ok(HashMap::new());
-    }
-    let data = backend.read_files_each(&operands, budget)?;
-    collect_prefetched(selected, data)
-}
-
-fn collect_prefetched(
-    selected: Vec<&Path>,
-    data: Vec<vnfs::OpResult<Vec<u8>>>,
-) -> io::Result<HashMap<PathBuf, Vec<u8>>> {
-    if data.len() != selected.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "cp: invalid read count",
-        ));
-    }
-    // A file can disappear after the metadata batch. Keep completed reads
-    // and let the ordinary copy loop diagnose failed operands in order.
-    Ok(selected
-        .into_iter()
-        .zip(data)
-        .filter_map(|(source, result)| result.ok().map(|bytes| (source.to_owned(), bytes)))
+    let paths = backend.paths().map_each(sources, ResolvePath::NoFollow);
+    let options = vnfs::files::PrefetchOptions::new()
+        .with_max_total_bytes(budget)
+        .with_max_bytes_per_file(max_file_bytes)
+        .with_min_files(2);
+    let outcomes = paths.dispatch(|mapped| backend.prefetch(mapped, options))?;
+    // Leave skipped and failed operands to ordinary cp in command-line order.
+    Ok(sources
+        .iter()
+        .zip(outcomes)
+        .filter_map(|(source, outcome)| {
+            let bytes = outcome.ok()?.data?;
+            Some((source.as_ref().to_owned(), bytes))
+        })
         .collect())
 }
 
@@ -1147,18 +1111,6 @@ mod tests {
         assert_eq!(cached[&sources[0]], b"abc");
         assert_eq!(cached[&sources[2]], b"defg");
         assert!(!cached.contains_key(&sources[1]));
-        let outcomes = backend
-            .read_files_each(&["/one".into(), "/missing".into(), "/two".into()], 7)
-            .unwrap();
-        assert_eq!(outcomes[0].as_deref().unwrap(), b"abc");
-        assert!(outcomes[1].is_err());
-        assert_eq!(outcomes[2].as_deref().unwrap(), b"defg");
-        let selected = vec![
-            sources[0].as_path(),
-            Path::new("missing"),
-            sources[2].as_path(),
-        ];
-        assert_eq!(collect_prefetched(selected, outcomes).unwrap(), cached);
         let missing = root.path().join("missing");
         assert_eq!(
             prefetch_regular_files(
@@ -1213,26 +1165,15 @@ mod tests {
             .map(&file, ResolvePath::Follow)
             .unwrap();
         assert_eq!(mapped, Path::new("/file"));
-        assert_eq!(
-            backend
-                .read_files_each(std::slice::from_ref(&mapped), 32)
-                .unwrap()[0]
-                .as_deref()
-                .unwrap(),
-            b"hello world"
-        );
-        // A disabled/empty budget must not become an inherited allocation limit.
-        let error = backend
-            .read_files_each(std::slice::from_ref(&mapped), 0)
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert!(
-            backend
-                .read_files_each(std::slice::from_ref(&mapped), 4)
-                .unwrap()[0]
-                .is_err()
-        );
-
+        for (budget, expected) in [(0, None), (4, None), (32, Some(b"hello world".as_slice()))] {
+            let options = vnfs::files::PrefetchOptions::new().with_max_total_bytes(budget);
+            let results = backend
+                .prefetch(std::slice::from_ref(&mapped), options)
+                .unwrap();
+            let file = results[0].as_ref().unwrap();
+            assert_eq!(file.attrs.len(), Some(11));
+            assert_eq!(file.data.as_deref(), expected);
+        }
         let mut bytes = Vec::new();
         backend.copy_to_writer(&mapped, &mut bytes).unwrap();
         assert_eq!(bytes, b"hello world");
