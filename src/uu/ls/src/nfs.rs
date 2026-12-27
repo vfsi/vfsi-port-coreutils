@@ -247,7 +247,7 @@ fn visit_ordered<F: vnfs::Vfsi>(
     let Ok(root) = session.map(path, ResolvePath::Follow) else {
         return Ok(WalkOutcome::Fallback);
     };
-    let mut pending = vec![path.to_path_buf()];
+    let paths = vnfs::helpers::OperandPaths::new(path, &root);
     let fields = attr_mask(config);
     let descend = |entry: &DirEntry| {
         entry
@@ -256,7 +256,7 @@ fn visit_ordered<F: vnfs::Vfsi>(
     };
     let mut delivered = false;
     let mut output_error = None;
-    let result = fs.walk_ordered(
+    let result = fs.walk_ordered_recoverable(
         &root,
         fs.limits()
             .walk_options()
@@ -265,23 +265,7 @@ fn visit_ordered<F: vnfs::Vfsi>(
         crate::vf_entry_order(config, session),
         descend,
         |listing, _| {
-            let rendered = vnfs::helpers::OperandPaths::new(path, &root).render(&listing.path)?;
-            if pending.last() != Some(&rendered) {
-                return Err(io::Error::other("unexpected VFSI directory visit order"));
-            }
-            // Remember only the unrendered frontier, in the same DFS order
-            // as the SDK. On a listing or budget failure each pending subtree
-            // can be handed to the kernel without replaying any headings.
-            pending.pop();
-            pending.extend(
-                listing
-                    .entries
-                    .iter()
-                    .rev()
-                    .filter(|entry| entry.attrs().is_dir() && descend(entry))
-                    .filter_map(|entry| entry.file_name())
-                    .map(|name| rendered.join(name)),
-            );
+            let rendered = paths.render(&listing.path)?;
             delivered = true;
             if let Err(error) = callback(WalkEntry {
                 path: rendered,
@@ -298,7 +282,17 @@ fn visit_ordered<F: vnfs::Vfsi>(
     }
     match result {
         Ok(_) => Ok(WalkOutcome::Complete),
-        Err(_) if delivered => Ok(WalkOutcome::Resume(pending)),
+        Err(failure) if delivered => {
+            if failure.remaining.is_empty() {
+                return Err(failure.error.into());
+            }
+            let pending = failure
+                .remaining
+                .iter()
+                .map(|dir| paths.render(dir))
+                .collect::<io::Result<_>>()?;
+            Ok(WalkOutcome::Resume(pending))
+        }
         Err(_) => Ok(WalkOutcome::Fallback),
     }
 }

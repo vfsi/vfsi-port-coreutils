@@ -1574,7 +1574,7 @@ fn list_recursive_vf<O: LsOutput>(
         nfs::WalkOutcome::Fallback => Ok(false),
         nfs::WalkOutcome::Complete => Ok(true),
         nfs::WalkOutcome::Resume(pending) => {
-            for path in pending.into_iter().rev() {
+            for path in pending {
                 let directory =
                     PathData::new(path.clone().into(), None, None, config, false, false);
                 let (read_dir, id) = match open_pending_recursive_dir(&path) {
