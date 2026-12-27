@@ -1,7 +1,8 @@
-#!/bin/bash -e
+#!/bin/bash
+set -eo pipefail
 ver="9.12"
 repo=https://github.com/coreutils/coreutils
-curl -L "${repo}/releases/download/v${ver}/coreutils-${ver}.tar.xz" | tar --strip-components=1 -xJf -
+curl -fL "${repo}/releases/download/v${ver}/coreutils-${ver}.tar.xz" | tar --strip-components=1 -xJf -
 
 # TODO stop backporting tests from master at GNU coreutils > $ver
 backport=(
@@ -9,8 +10,15 @@ backport=(
   env/env.sh
   env/printenv.sh
 )
-for f in "${backport[@]}"
-  do curl -L ${repo}/raw/refs/heads/master/tests/$f > tests/$f
+# Fetch directly from the raw host. A failed redirect can otherwise leave
+# an XML error response in place of a test and look like a regression.
+for f in "${backport[@]}"; do
+  curl -fsSL --retry 4 --retry-all-errors --output "tests/$f.tmp" \
+    "https://raw.githubusercontent.com/coreutils/coreutils/refs/heads/master/tests/$f"
+  test -s "tests/$f.tmp"
+  bash -n "tests/$f.tmp"
+  cat "tests/$f.tmp" > "tests/$f"
+  rm "tests/$f.tmp"
 done
 
 # A test that does not exist in $ver at all is absent from its test list, so
