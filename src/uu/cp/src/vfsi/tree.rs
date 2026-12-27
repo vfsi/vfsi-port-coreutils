@@ -12,8 +12,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use vnfs::directory::{
-    Attributes, Attrs, AttrsOptions, FsObjId, Permissions, SetAttrs, TreeBuildMode, TreeEntry,
-    TreeOptions, WalkControl, WalkOptions,
+    Attributes, Attrs, AttrsOptions, FsObjId, Permissions, SetAttrs, TreeBuildMode, TreeImport,
+    TreeImportOptions, TreeOptions, WalkControl, WalkOptions,
 };
 use vnfs::files::{Capabilities, Vfsi, VfsiExt};
 
@@ -23,23 +23,6 @@ const MAX_FILES: usize = 100_000;
 const MAX_ENTRIES: usize = MAX_FILES + 16_384;
 const MAX_PATH_BYTES: usize = 64 << 20;
 const MAX_DEPTH: usize = 128;
-
-#[derive(Default)]
-struct PlanBudget {
-    files: usize,
-    entries: usize,
-}
-
-impl PlanBudget {
-    fn admit(&mut self, directory: bool) -> io::Result<()> {
-        if self.entries >= MAX_ENTRIES || (!directory && self.files >= MAX_FILES) {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
-        self.entries += 1;
-        self.files += usize::from(!directory);
-        Ok(())
-    }
-}
 
 #[derive(Default, Clone, Copy)]
 struct Policy<'a> {
@@ -344,23 +327,14 @@ fn copy_trees(
     } = plan_destinations(fs, sources, target, parent, policy)?;
     // An existing name can select the wrong primary or replace an unrelated
     // inode. Leave these combinations to cp's ordered link handling.
-    if policy.links
-        && (policy.skip
-            || !old.is_empty()
-            || !fs.capabilities().ok()?.contains(Capabilities::HARDLINKS))
-    {
+    if policy.links && (policy.skip || !old.is_empty()) {
         return None;
     }
-    let mut primaries = HashMap::<FsObjId, PathBuf>::new();
     let mask = uucore::mode::get_umask();
-    let mut entries = Vec::new();
-    let mut copies = Vec::new();
-    let mut links = Vec::new();
-    let mut root = None;
-    let mut path_budget = MAX_PATH_BYTES;
     let mut source_ids = HashSet::new();
     let mut overwritten = HashSet::new();
-    let mut budget = PlanBudget::default();
+    let mut remaining_files = MAX_FILES;
+    let mut entries = 0;
     let mut fields = Attributes::MODE;
     if sparse != SparseMode::Never {
         fields |= Attributes::SIZE | Attributes::BLOCKS;
@@ -371,148 +345,83 @@ fn copy_trees(
     if policy.links || !old.is_empty() {
         fields |= Attributes::identity();
     }
-    for (from, prefix) in sources.iter().zip(prefixes) {
-        let completion = fs
-            .walk(from, walk_options(fields), |event| {
-                let unsupported = || io::Error::from(io::ErrorKind::Unsupported);
-                let a = event.entry.attrs();
-                let rel = if event.depth == 0 {
-                    prefix.clone()
-                } else {
-                    prefix.join(event.relative_path())
-                };
-                let existing = old.get(&rel);
-                budget.admit(a.is_dir())?;
-                path_budget = path_budget
-                    .checked_sub(rel.as_os_str().len())
-                    .ok_or_else(unsupported)?;
-                if rel.components().count() > MAX_DEPTH {
-                    return Err(unsupported());
-                }
-                if event.depth == 0 && !a.is_dir() {
-                    return Err(unsupported());
-                }
-                if a.is_symlink() && existing.is_none() && !policy.times && !policy.links {
-                    links.push((rel, event.entry.path().to_owned()));
-                    return Ok(WalkControl::Continue);
-                }
-                // TreeBuilder handles Unix mode bits. Leave extended ACLs
-                // to the existing ACL-aware path before any file is written.
-                if let Some(paths) = policy.preserve_mode
-                    && uucore::fsxattr::has_acl(paths.local_path(event.entry.path())?, false)
-                {
-                    return Err(unsupported());
-                }
-                let mode = a.mode().ok_or_else(unsupported)?;
-                if mode & 0o7000 != 0 {
-                    return Err(unsupported());
-                }
-                if a.is_dir() {
-                    if existing.is_some_and(|prior| !prior.is_dir()) {
-                        return Err(unsupported());
-                    }
-                    if let Some(attrs) = policy.metadata(a, existing.is_some(), mask)? {
-                        if rel.as_os_str().is_empty() {
-                            root = Some(attrs);
-                        } else {
-                            entries.push(TreeEntry::dir(rel).with_attrs(attrs));
-                        }
-                    }
-                } else if a.is_file()
-                    && (sparse == SparseMode::Never
-                        || a.blocks().ok_or_else(unsupported)?
-                            >= a.len().ok_or_else(unsupported)?.div_ceil(512))
-                {
-                    if !old.is_empty() {
-                        source_ids.insert(identity(a)?);
-                    }
-                    if let Some(prior) = existing {
-                        if !prior.is_file()
-                            || prior.mode().ok_or_else(unsupported)? & 0o7000 != 0
-                            || !overwritten.insert(identity(prior)?)
-                        {
-                            return Err(unsupported());
-                        }
-                        if policy.skip {
-                            return Ok(WalkControl::Continue);
-                        }
-                    }
-                    if policy.links {
-                        match primaries.entry(identity(a)?) {
-                            std::collections::hash_map::Entry::Occupied(first) => {
-                                let primary = first.get();
-                                path_budget = path_budget
-                                    .checked_sub(primary.as_os_str().len())
-                                    .ok_or_else(unsupported)?;
-                                entries.push(TreeEntry::hard_link(rel, primary));
-                                return Ok(WalkControl::Continue);
-                            }
-                            std::collections::hash_map::Entry::Vacant(first) => {
-                                first.insert(rel.clone());
-                            }
-                        }
-                    }
-                    copies.push((
-                        rel,
-                        event.entry.path().to_owned(),
-                        policy.metadata(a, existing.is_some(), mask)?,
-                    ));
-                } else {
-                    return Err(unsupported());
-                }
-                Ok(WalkControl::Continue)
-            })
-            .ok()?;
-        if !matches!(completion, vnfs::directory::TraversalCompletion::Complete) {
-            return None;
-        }
-    }
-    if !source_ids.is_disjoint(&overwritten) {
-        return None;
-    }
-    // READDIR can list files we cannot open. Check readability before
-    // creating directories or changing any existing destination.
-    for batch in copies.chunks(128) {
-        let paths = batch.iter().map(|(_, src, _)| src).collect::<Vec<_>>();
-        let files = fs.vopen(&paths).ok()?;
-        fs.vclose(files).ok()?;
-    }
-    entries.extend(copies.into_iter().map(|(name, src, attrs)| {
-        let entry = TreeEntry::copy(name, src);
-        if let Some(attrs) = attrs {
-            entry.with_attrs(attrs)
-        } else {
-            entry
-        }
-    }));
-    for batch in links.chunks(128) {
-        let paths = batch.iter().map(|(_, src)| src).collect::<Vec<_>>();
-        let targets = fs.vread_link(&paths).ok()?;
-        if targets.len() != batch.len() {
-            return None;
-        }
-        for ((name, _), target) in batch.iter().zip(targets) {
-            path_budget = path_budget.checked_sub(target.as_os_str().len())?;
-            entries.push(TreeEntry::symlink(name, target));
-        }
-    }
-    let mut opts = TreeOptions::new()
+    let options = TreeOptions::new()
         .with_mode(mode)
         .with_max_bytes(u64::MAX)
         .with_max_path_bytes(MAX_PATH_BYTES)
         .with_max_entries(MAX_ENTRIES)
         .with_max_depth(MAX_DEPTH);
-    if let Some(attrs) = root {
-        opts = opts.with_root_attrs(attrs);
+    let imports = TreeImportOptions::new()
+        .with_fields(fields)
+        .with_hard_links(policy.links);
+    let roots = prefixes.into_iter().zip(sources).collect::<Vec<_>>();
+    let plan = fs
+        .tree_builder(root_path)
+        .with_options(options)
+        .add_trees_with(&roots, imports, |rel, entry| {
+            let unsupported = || io::Error::from(io::ErrorKind::Unsupported);
+            let a = entry.attrs();
+            let existing = old.get(rel);
+            if !a.is_dir() {
+                remaining_files = remaining_files.checked_sub(1).ok_or_else(unsupported)?;
+            }
+            if a.is_symlink() && existing.is_none() && !policy.times && !policy.links {
+                entries += 1;
+                return Ok(TreeImport::Copy);
+            }
+            // TreeBuilder handles Unix mode bits. Leave extended ACLs
+            // to the existing ACL-aware path before any file is written.
+            if let Some(paths) = policy.preserve_mode
+                && uucore::fsxattr::has_acl(paths.local_path(entry.path())?, false)
+            {
+                return Err(unsupported());
+            }
+            if a.mode().ok_or_else(unsupported)? & 0o7000 != 0 {
+                return Err(unsupported());
+            }
+            if a.is_dir() {
+                if existing.is_some_and(|prior| !prior.is_dir()) {
+                    return Err(unsupported());
+                }
+            } else if a.is_file()
+                && (sparse == SparseMode::Never
+                    || a.blocks().ok_or_else(unsupported)?
+                        >= a.len().ok_or_else(unsupported)?.div_ceil(512))
+            {
+                if !old.is_empty() {
+                    source_ids.insert(identity(a)?);
+                }
+                if let Some(prior) = existing {
+                    if !prior.is_file()
+                        || prior.mode().ok_or_else(unsupported)? & 0o7000 != 0
+                        || !overwritten.insert(identity(prior)?)
+                    {
+                        return Err(unsupported());
+                    }
+                    if policy.skip {
+                        return Ok(TreeImport::Skip);
+                    }
+                }
+            } else {
+                return Err(unsupported());
+            }
+            let action = match policy.metadata(a, existing.is_some(), mask)? {
+                Some(attrs) => TreeImport::WithAttrs(attrs),
+                None if a.is_dir() => return Ok(TreeImport::Skip),
+                None => TreeImport::Copy,
+            };
+            entries += usize::from(!rel.as_os_str().is_empty());
+            Ok(action)
+        });
+    plan.status().ok()?;
+    if !source_ids.is_disjoint(&overwritten) {
+        return None;
     }
     if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
-        eprintln!("[profile] cp_vfsi_method=tree entries={}", entries.len());
+        eprintln!("[profile] cp_vfsi_method=tree entries={entries}");
     }
     // Never replay a partially executed build.
-    Some(
-        fs.build_tree_with(root_path, entries, opts)
-            .map_err(vnfs::error::IndexedError::into_cause),
-    )
+    Some(plan.build().map_err(vnfs::error::IndexedError::into_cause))
 }
 
 #[cfg(test)]

@@ -46,12 +46,12 @@
 
 Plain `cp -R` can batch directory discovery, file copies, link creation and
 final permissions on a single NFSv4.2 mount with server-side COPY. The
-experimental path requires a development checkout of vnfs with
-`TreeBuildMode::MergeOverwrite`. The normal build uses the pinned release.
+`vnfs` feature includes the tree planner. It uses `TreeBuilder::add_trees_with`
+for bounded discovery, link resolution and readability checks. cp selects
+which entries and attributes to copy before any writes.
 
 ```sh
-RUSTFLAGS="--cfg vnfs_tree" cargo build --release -p uu_cp --features vnfs \
-  --config "patch.crates-io.vnfs.path='$HOME/vnfs/crates/vnfs'"
+cargo build --release -p uu_cp --features vnfs
 export VNFS_IMPL=nfs VNFS_CP_TREE=1 VNFS_PROFILE=1
 target/release/cp -R source new-directory
 target/release/cp -R docs images existing-directory/

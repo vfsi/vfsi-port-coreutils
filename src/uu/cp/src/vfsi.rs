@@ -632,7 +632,6 @@ fn copy_stream_entries(
     (attempted || result.is_ok()).then_some(result)
 }
 
-#[cfg(vnfs_tree)]
 pub(super) mod tree;
 
 #[cfg(test)]
