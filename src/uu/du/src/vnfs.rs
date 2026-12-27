@@ -57,11 +57,7 @@ pub fn supports(options: &TraversalOptions, operands: usize) -> bool {
 }
 
 fn attr_mask(options: &TraversalOptions) -> Attributes {
-    let mut masks = Attributes::MODE
-        | Attributes::SIZE
-        | Attributes::NLINK
-        | Attributes::identity()
-        | Attributes::BLOCKS;
+    let mut masks = Attributes::disk_usage();
     masks |= match options.time {
         Some(MetadataTimeField::Modification) => Attributes::MTIME,
         Some(MetadataTimeField::Access) => Attributes::ATIME,
@@ -228,46 +224,20 @@ fn traverse_pages(
     // batch approved siblings, but never lists excluded child directories.
     // Retain only one accumulator per directory, bounded by the walk's shared
     // entry/path budgets; file metadata and pages are consumed immediately.
-    struct Directory {
-        usage: Usage,
-        parent: usize,
-        depth: usize,
-        position: usize,
-        entries: usize,
-    }
+    use vnfs::helpers::{DirectoryFold, EntryPosition};
     struct LinkedFile {
         order: Vec<usize>,
         usage: Usage,
-        parent: usize,
-        depth: usize,
+        position: EntryPosition,
     }
     let paths = vnfs::helpers::OperandPaths::new(path, vroot);
-    let mut directories = vec![Directory {
-        usage: usage_from_attrs(path, root_attrs, options)?,
-        parent: 0,
-        depth: 0,
-        position: 0,
-        entries: 0,
-    }];
+    let mut directories = DirectoryFold::new(vroot, usage_from_attrs(path, root_attrs, options)?);
     let mut directory_ids = Vec::new();
-    let mut positions = HashMap::default();
-    positions.insert(vroot.to_path_buf(), 0usize);
     let mut linked: HashMap<FsObjId, LinkedFile> = HashMap::default();
     let completion = visit(&mut |index, listing| {
-        if index != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "du: invalid root index",
-            ));
-        }
-        let parent = *positions.get(&listing.path).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "du: unadmitted directory page")
-        })?;
-        let depth = directories[parent].depth + 1;
+        let positions = directories.positions(index, &listing)?;
         let mut pruned = Vec::new();
-        for entry in listing.entries {
-            let position = directories[parent].entries;
-            directories[parent].entries += 1;
+        for (position, entry) in positions.zip(listing.entries) {
             let (path, attrs) = entry.into_parts();
             // Totals-only runs never display file paths. Validate them without
             // allocating a second path per file, including deferred hard links.
@@ -308,20 +278,7 @@ fn traverse_pages(
                     }
                     directory_ids.push(id);
                 }
-                let child = directories.len();
-                if positions.insert(path, child).is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "du: duplicate directory",
-                    ));
-                }
-                directories.push(Directory {
-                    usage,
-                    parent,
-                    depth,
-                    position,
-                    entries: 0,
-                });
+                directories.admit(position, path, usage)?;
             } else {
                 if !options.count_links
                     && let Some(info) = attrs.fs_obj_id()
@@ -337,14 +294,7 @@ fn traverse_pages(
                         // Discovery is batched, but hard-link attribution
                         // follows the original DFS. Retain only linked files;
                         // ordinary one-link files are consumed immediately.
-                        let mut order = Vec::with_capacity(depth);
-                        order.push(position);
-                        let mut ancestor = parent;
-                        while ancestor != 0 {
-                            order.push(directories[ancestor].position);
-                            ancestor = directories[ancestor].parent;
-                        }
-                        order.reverse();
+                        let order = directories.depth_first_key(position)?;
                         if linked
                             .get(&info)
                             .is_none_or(|previous| order < previous.order)
@@ -354,8 +304,7 @@ fn traverse_pages(
                                 LinkedFile {
                                     order,
                                     usage,
-                                    parent,
-                                    depth,
+                                    position,
                                 },
                             );
                         }
@@ -365,10 +314,10 @@ fn traverse_pages(
                         continue;
                     }
                 }
-                accumulate(&mut directories[parent].usage, &usage);
+                accumulate(directories.parent_mut(position)?, &usage);
                 if options.all {
                     output
-                        .send(usage, depth, false)
+                        .send(usage, position.depth(), false)
                         .map_err(|_| io::Error::from_raw_os_error(libc::EPIPE))?;
                 }
             }
@@ -379,27 +328,21 @@ fn traverse_pages(
     if completion.as_slice() != [TraversalCompletion::Complete] {
         return Err(io::Error::other("vnfs walk did not finish its root"));
     }
-    drop(positions);
+
     counted.extend(directory_ids);
     for (id, file) in linked {
         counted.insert(id);
-        accumulate(&mut directories[file.parent].usage, &file.usage);
+        accumulate(directories.parent_mut(file.position)?, &file.usage);
         if options.all {
-            output.send(file.usage, file.depth, false)?;
+            output.send(file.usage, file.position.depth(), false)?;
         }
     }
-    // Discovery always precedes descendants. Reverse reduction therefore emits
-    // every directory after its files and subdirectories, independent of page
-    // boundaries and sibling prefetch order. No complete tree of file entries
-    // or output lines is retained.
-    while directories.len() > 1 {
-        let child = directories.pop().unwrap();
+    directories.reduce(|parent, child, depth| {
         if !options.separate_dirs {
-            accumulate(&mut directories[child.parent].usage, &child.usage);
+            accumulate(parent, &child);
         }
-        output.send(child.usage, child.depth, true)?;
-    }
-    Ok(directories.pop().unwrap().usage)
+        output.send(child, depth, true)
+    })
 }
 
 /// Compute `du` for `path` through VFSI.
