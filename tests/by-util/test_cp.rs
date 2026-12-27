@@ -10078,7 +10078,7 @@ fn test_round_robin_opt_in_retains_small_file_and_no_clobber_fallback() {
     at.write("out/one", "keep");
     scene
         .ucmd()
-        .env("VNFS_IMPL", "dummy")
+        .env("VNFS_IMPL", "local")
         .env("VNFS_CP_STREAM_BYTES", "2097152")
         .args(&["--reflink=never", "-n", "one", "two", "out"])
         .succeeds();

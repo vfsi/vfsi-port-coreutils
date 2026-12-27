@@ -711,7 +711,7 @@ mod tests {
             let _batch = BatchGuard;
             CTX.with(|slot| {
                 *slot.borrow_mut() = Some(Context {
-                    backend: Backend::Dummy {
+                    backend: Backend::Local {
                         fs: Posix::new(root.path()).unwrap(),
                         paths: PathMapper::new(root.path()).unwrap(),
                     },
@@ -956,7 +956,7 @@ mod tests {
         let dest = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("one"), b"first").unwrap();
         std::fs::write(root.path().join("two"), b"second").unwrap();
-        let backend = Backend::Dummy {
+        let backend = Backend::Local {
             fs: Posix::new(root.path()).unwrap(),
             paths: PathMapper::new(root.path()).unwrap(),
         };
@@ -1028,7 +1028,7 @@ mod tests {
         if File::open(&source).is_ok() {
             return; // A privileged test runner can read mode-000 files.
         }
-        let backend = Backend::Dummy {
+        let backend = Backend::Local {
             fs: Posix::new(root.path()).unwrap(),
             paths: PathMapper::new(root.path()).unwrap(),
         };
@@ -1058,7 +1058,7 @@ mod tests {
         for source in &sources {
             std::fs::write(source, b"source").unwrap();
         }
-        let backend = Backend::Dummy {
+        let backend = Backend::Local {
             fs: Posix::new(root.path()).unwrap(),
             paths: PathMapper::new(root.path()).unwrap(),
         };
@@ -1078,7 +1078,7 @@ mod tests {
         File::create(root.path().join("source")).unwrap();
         let dest = root.path().join("dest");
         std::fs::write(&dest, b"old destination").unwrap();
-        let backend = Backend::Dummy {
+        let backend = Backend::Local {
             fs: Posix::new(root.path()).unwrap(),
             paths: PathMapper::new(root.path()).unwrap(),
         };
@@ -1091,7 +1091,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let dest = tempfile::tempdir().unwrap();
-        let backend = Backend::Dummy {
+        let backend = Backend::Local {
             fs: Posix::new(root.path()).unwrap(),
             paths: PathMapper::new(root.path()).unwrap(),
         };
@@ -1128,7 +1128,7 @@ mod tests {
             .set_len((MAX_PREFETCH_FILE_BYTES + 1) as u64)
             .unwrap();
         std::os::unix::fs::symlink("one", root.path().join("link")).unwrap();
-        let backend = Backend::Dummy {
+        let backend = Backend::Local {
             fs: Posix::new(root.path()).unwrap(),
             paths: PathMapper::new(root.path()).unwrap(),
         };
@@ -1186,7 +1186,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("file");
         std::fs::write(&file, b"hello world").unwrap();
-        let backend = Backend::Dummy {
+        let backend = Backend::Local {
             fs: Posix::new(root.path()).unwrap(),
             paths: PathMapper::new(root.path()).unwrap(),
         };

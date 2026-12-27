@@ -5,7 +5,7 @@
 
 //! Opt-in VFSI-backed traversal for `du` on Linux NFS mounts.
 //!
-//! When `VNFS_IMPL=dummy|nfs` and the operand lies on an NFS mount, traversal
+//! When `VNFS_IMPL=local|nfs` and the operand lies on an NFS mount, traversal
 //! batches bounded directory pages through the high-level `vnfs` API.
 //! It asks the server for file attributes in the `READDIR` reply instead of issuing one kernel
 //! `lstat` per entry. Enabling it does not change the output: this module
@@ -444,7 +444,7 @@ pub fn try_du(
     let mut output = Output::new(print_tx);
     let mut counted = HashSet::default();
     let result = match session {
-        Session::Dummy { fs, .. } => traverse(fs, path, &vroot, options, &mut output, &mut counted),
+        Session::Local { fs, .. } => traverse(fs, path, &vroot, options, &mut output, &mut counted),
         Session::Nfs { session, .. } => traverse(
             session.fs(),
             path,
@@ -600,7 +600,7 @@ mod tests {
     /// `(path, size, inodes, depth)` for every emitted entry plus the root
     /// total.
     fn run(root: &Path, options: &TraversalOptions) -> (Vec<(PathBuf, u64, u64, usize)>, Usage) {
-        let backend = Posix::new(root).expect("dummy root");
+        let backend = Posix::new(root).expect("local root");
         let (tx, rx) = mpsc::channel();
         let total = traverse(
             &backend,

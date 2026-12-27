@@ -5,7 +5,7 @@
 
 //! NFS-aware entry source for `ls`: when a target directory is mounted on NFS
 //! and the `VNFS_IMPL` environment variable selects a vectorized backend
-//! (`dummy` or `nfs`), directory contents are enumerated through the `vnfs`
+//! (`local` or `nfs`), directory contents are enumerated through the `vnfs`
 //! application API instead of `std::fs`.
 
 use std::cell::RefCell;
@@ -264,7 +264,7 @@ pub(crate) fn try_visit_walk_vf(
 
         let t0 = std::time::Instant::now();
         let outcome = match &ctx.backend {
-            Backend::Dummy { fs, .. } => {
+            Backend::Local { fs, .. } => {
                 visit_ordered(fs, ctx.backend.paths(), path, config, &mut callback)?
             }
             Backend::Nfs { session, .. } => visit_ordered(
@@ -359,9 +359,9 @@ mod tests {
     use std::path::Path;
     use vnfs::{ScalarExt, Vfsi};
 
-    fn dummy_ctx(root: &Path) -> VfContext {
+    fn local_ctx(root: &Path) -> VfContext {
         VfContext {
-            backend: Backend::Dummy {
+            backend: Backend::Local {
                 fs: Posix::new(root).unwrap(),
                 paths: PathMapper::new(root).unwrap(),
             },
@@ -477,7 +477,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("good")).unwrap();
         std::fs::write(root.path().join("good/file"), b"data").unwrap();
-        let mut ctx = dummy_ctx(root.path());
+        let mut ctx = local_ctx(root.path());
         let dirs = [
             root.path().join("good"),
             root.path().join("vanished"),
@@ -498,7 +498,7 @@ mod tests {
             std::fs::create_dir_all(root.path().join(d)).unwrap();
             std::fs::write(root.path().join(d).join("f.txt"), b"x").unwrap();
         }
-        let mut ctx = dummy_ctx(root.path());
+        let mut ctx = local_ctx(root.path());
         let dirs = [root.path().join("d1"), root.path().join("d2")];
         let paths: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
         let masks = Attributes::MODE | Attributes::SIZE;
@@ -514,7 +514,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("d")).unwrap();
         std::fs::write(root.path().join("d/item"), b"hello").unwrap();
-        let mut ctx = dummy_ctx(root.path());
+        let mut ctx = local_ctx(root.path());
         let path = root.path().join("d");
         let mut results = ctx_open_many(
             &mut ctx,
@@ -545,7 +545,7 @@ mod tests {
         std::fs::write(root.path().join("d1"), b"not a directory").unwrap();
         std::fs::create_dir_all(root.path().join("d2")).unwrap();
         std::fs::write(root.path().join("d2/b.txt"), b"b").unwrap();
-        let mut ctx = dummy_ctx(root.path());
+        let mut ctx = local_ctx(root.path());
         let dirs = [
             root.path().join("d0"),
             root.path().join("d1"),

@@ -19,13 +19,13 @@ use vnfs::posix::Posix;
 pub use vnfs::nfs::mount::NfsMount;
 
 enum Implementation {
-    Dummy,
+    Local,
     Nfs,
 }
 
 fn selected() -> Option<Implementation> {
     match std::env::var("VNFS_IMPL").as_deref() {
-        Ok("dummy") => Some(Implementation::Dummy),
+        Ok("local" | "dummy") => Some(Implementation::Local),
         Ok("nfs") => Some(Implementation::Nfs),
         _ => None,
     }
@@ -54,7 +54,7 @@ pub fn nfs_mount_root(path: &Path) -> Option<NfsMount> {
 /// One command's mounted namespace and backend. Output paths remain kernel
 /// paths; direct NFS I/O still has a separate cache from the kernel client.
 pub enum Session {
-    Dummy {
+    Local {
         fs: Posix,
         paths: PathMapper,
     },
@@ -64,10 +64,23 @@ pub enum Session {
     },
 }
 
+// Expand at the call site so both backends retain static dispatch.
+macro_rules! with_backend {
+    ($session:expr, $fs:ident, $call:expr) => {
+        match $session {
+            Session::Local { fs: $fs, .. } => $call,
+            Session::Nfs { session, .. } => {
+                let $fs = session.fs();
+                $call
+            }
+        }
+    };
+}
+
 impl Session {
     pub fn open(root: &NfsMount) -> io::Result<Self> {
         match selected() {
-            Some(Implementation::Dummy) => Ok(Self::Dummy {
+            Some(Implementation::Local) => Ok(Self::Local {
                 fs: Posix::new(root.local_path())?,
                 paths: PathMapper::new(root.local_path())?,
             }),
@@ -89,14 +102,14 @@ impl Session {
     /// to that command. No filesystem effects are submitted by this check.
     pub fn matches(&self, root: &NfsMount) -> bool {
         match self {
-            Self::Dummy { paths, .. } => paths.local_root() == root.local_path(),
+            Self::Local { paths, .. } => paths.local_root() == root.local_path(),
             Self::Nfs { session, .. } => session.mount() == root,
         }
     }
 
     pub fn paths(&self) -> &PathMapper {
         match self {
-            Self::Dummy { paths, .. } => paths,
+            Self::Local { paths, .. } => paths,
             Self::Nfs { session, .. } => session.paths(),
         }
     }
@@ -107,10 +120,7 @@ impl Session {
         fields: Attributes,
     ) -> vnfs::EachResult<vnfs::directory::Attrs> {
         let options = vnfs::directory::AttrsOptions::nofollow(fields).require_all();
-        match self {
-            Self::Dummy { fs, .. } => fs.vattrs_each(paths, options),
-            Self::Nfs { session, .. } => session.fs().vattrs_each(paths, options),
-        }
+        with_backend!(self, fs, fs.vattrs_each(paths, options))
     }
 
     fn listing_options(fields: Attributes) -> ListDirOptions {
@@ -120,10 +130,7 @@ impl Session {
 
     pub fn read_dir(&self, path: &Path, fields: Attributes) -> io::Result<Vec<DirEntry>> {
         let options = Self::listing_options(fields);
-        match self {
-            Self::Dummy { fs, .. } => fs.list_with(path, options),
-            Self::Nfs { session, .. } => session.fs().list_with(path, options),
-        }
+        with_backend!(self, fs, fs.list_with(path, options))
     }
 
     pub fn read_dirs<P: AsRef<Path>>(
@@ -132,31 +139,22 @@ impl Session {
         fields: Attributes,
     ) -> io::Result<Vec<vnfs::OpResult<DirectoryListing>>> {
         let options = Self::listing_options(fields);
-        match self {
-            Self::Dummy { fs, .. } => fs.vlist_each(dirs, options),
-            Self::Nfs { session, .. } => session.fs().vlist_each(dirs, options),
-        }
+        with_backend!(self, fs, fs.vlist_each(dirs, options))
     }
 
     pub fn read_files(&self, paths: &[PathBuf], limit: usize) -> io::Result<Vec<Vec<u8>>> {
         let limit = std::num::NonZeroUsize::new(limit)
             .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
         let options = ReadOptions::new().with_max_total_bytes(limit);
-        match self {
-            Self::Dummy { fs, .. } => fs.vread_with(paths, options),
-            Self::Nfs { session, .. } => session.fs().vread_with(paths, options),
-        }
-        .map_err(vnfs::error::IndexedError::into_cause)
+        with_backend!(self, fs, fs.vread_with(paths, options))
+            .map_err(vnfs::error::IndexedError::into_cause)
     }
     pub fn copy_to_writer(&self, path: &Path, writer: &mut impl io::Write) -> io::Result<u64> {
-        match self {
-            Self::Dummy { fs, .. } => {
-                vnfs::helpers::copy_to_writer(fs, path, writer, StreamOptions::default())
-            }
-            Self::Nfs { session, .. } => {
-                vnfs::helpers::copy_to_writer(session.fs(), path, writer, StreamOptions::default())
-            }
-        }
+        with_backend!(
+            self,
+            fs,
+            vnfs::helpers::copy_to_writer(fs, path, writer, StreamOptions::default())
+        )
     }
     /// Copy into caller-admitted writers; destination policy stays with the utility.
     pub fn copy_to_writers<W: io::Write>(
@@ -165,12 +163,11 @@ impl Session {
         writers: &mut [W],
         options: vnfs::helpers::WriterCopyOptions,
     ) -> io::Result<Vec<u64>> {
-        match self {
-            Self::Dummy { fs, .. } => vnfs::helpers::copy_to_writers(fs, paths, writers, options),
-            Self::Nfs { session, .. } => {
-                vnfs::helpers::copy_to_writers(session.fs(), paths, writers, options)
-            }
-        }
+        with_backend!(
+            self,
+            fs,
+            vnfs::helpers::copy_to_writers(fs, paths, writers, options)
+        )
         .map_err(vnfs::error::IndexedError::into_cause)
     }
     /// None means server COPY was not submitted and another method may be used.
@@ -213,7 +210,7 @@ mod tests {
         std::fs::create_dir(root.path().join("empty")).unwrap();
         std::fs::create_dir(root.path().join("full")).unwrap();
         std::fs::write(root.path().join("full/file"), b"data").unwrap();
-        let backend = Session::Dummy {
+        let backend = Session::Local {
             fs: Posix::new(root.path()).unwrap(),
             paths: PathMapper::new(root.path()).unwrap(),
         };
