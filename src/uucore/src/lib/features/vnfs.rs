@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use vnfs::directory::{Attributes, DirEntry, DirectoryListing, ListDirOptions};
 use vnfs::files::{
-    Capabilities, CopyOptions, PrefetchOptions, PrefetchedFile, ScalarExt, StreamOptions, Vfsi,
+    Capabilities, PrefetchOptions, PrefetchedFile, ScalarExt, StagedCopy, StreamOptions, Vfsi,
     VfsiExt,
 };
 use vnfs::helpers::{PathMapper, ResolvePath};
@@ -169,7 +169,7 @@ impl Session {
     pub fn try_server_copy(
         &self,
         pairs: &[(PathBuf, PathBuf)],
-    ) -> Option<io::Result<Vec<vnfs::OpResult<()>>>> {
+    ) -> Option<vnfs::EachResult<StagedCopy<vnfs::nfs::Nfs>>> {
         let Self::Nfs {
             session,
             copy_capabilities,
@@ -189,7 +189,7 @@ impl Session {
         };
         capabilities
             .contains(Capabilities::SERVER_COPY)
-            .then(|| session.fs().vcopy_each(pairs, CopyOptions::default()))
+            .then(|| session.fs().vstage_copy(pairs))
     }
 }
 

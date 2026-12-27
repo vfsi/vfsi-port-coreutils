@@ -93,3 +93,16 @@ Duplicate output names, overlapping inputs and outputs, link conflicts,
 special files, sparse files detected in automatic mode and
 unsupported options use the normal copy path. Once the build starts, errors
 can leave partial files and the copy is never replayed.
+
+## Staged server copies on Linux
+
+With `VNFS_IMPL=nfs VNFS_CP_SERVER_COPY=1`, a batch of independent regular
+files targeting fresh names on one NFSv4.2 mount can use `vstage_copy`.
+The SDK reserves private siblings exclusively. As cp reaches each operand,
+it publishes the completed file by creating a hard link through the kernel
+mount. A racing destination is never replaced by this publication. Skipped
+stages are discarded. Failed or uncertain copies stop the batch without
+replay. A crash or an ambiguous reply may leave a private file behind.
+
+Use only with a trusted, stable directory and hard-link support. The direct
+client and the kernel do not share cached data or metadata.

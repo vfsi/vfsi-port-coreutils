@@ -32,29 +32,21 @@ fn nfs_mount(path: &Path) -> Option<Mount> {
     uucore::vnfs::nfs_mount(existing_ancestor(path))
 }
 
-struct PreparedCopy {
+struct PreparedCopy<T> {
     dest: PathBuf,
-    temp: PathBuf,
+    staged: T,
 }
 
 struct Context {
     backend: Backend,
     prefetched: HashMap<PathBuf, Vec<u8>>,
-    prepared_copies: HashMap<PathBuf, PreparedCopy>,
+    prepared_copies: HashMap<PathBuf, PreparedCopy<vnfs::files::StagedCopy<vnfs::nfs::Nfs>>>,
 }
 
 impl Context {
     fn clear_batch(&mut self) {
         self.prefetched.clear();
-        for (_, prepared) in self.prepared_copies.drain() {
-            let _ = std::fs::remove_file(prepared.temp);
-        }
-    }
-}
-
-impl Drop for Context {
-    fn drop(&mut self) {
-        self.clear_batch();
+        self.prepared_copies.clear();
     }
 }
 
@@ -98,69 +90,45 @@ fn configured_batch_bytes() -> Option<u64> {
 }
 
 fn server_copy_enabled() -> bool {
-    // Direct COPY followed by kernel metadata/rename does not share caches.
+    // Direct COPY followed by kernel metadata does not share caches.
     // Keep this experimental path explicit until coherent publication exists.
     std::env::var("VNFS_CP_SERVER_COPY").as_deref() == Ok("1")
 }
 
 // Only a proven unsubmitted input permits another copy method. A definite
 // failure can include partial effects; an uncertain failure can still be live.
-fn server_copy_completed(outcome: vnfs::OpResult<()>) -> io::Result<bool> {
-    match outcome {
-        Ok(()) => Ok(true),
-        Err(error) if error.state() == vnfs::error::FailureState::NotAttempted => Ok(false),
-        Err(error) => Err(error.into_cause()),
-    }
-}
-
-fn retain_server_copies(
-    prepared: &mut HashMap<PathBuf, PreparedCopy>,
-    plans: Vec<(PathBuf, PreparedCopy)>,
-    outcomes: io::Result<Vec<vnfs::OpResult<()>>>,
+fn retain_server_copies<T>(
+    prepared: &mut HashMap<PathBuf, PreparedCopy<T>>,
+    plans: Vec<(PathBuf, PathBuf)>,
+    outcomes: vnfs::EachResult<T>,
 ) -> io::Result<bool> {
-    // An outer rejection guarantees that no input COPY was dispatched.
     let Ok(outcomes) = outcomes else {
         return Ok(false);
     };
     if outcomes.len() != plans.len() {
-        for (_, copy) in plans {
-            let _ = std::fs::remove_file(copy.temp);
-        }
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid server-copy outcome count",
         ));
     }
-    let mut first_error = None;
-    let mut copied = false;
-    for (index, ((source, copy), outcome)) in plans.into_iter().zip(outcomes).enumerate() {
-        match server_copy_completed(outcome) {
-            Ok(true) => {
-                copied = true;
-                prepared.insert(source, copy);
+    // Keep ownership local until the entire reply has been checked. This
+    // releases all completed siblings even if process exit skips TLS Drop.
+    let mut completed = HashMap::new();
+    for (index, ((source, dest), outcome)) in plans.into_iter().zip(outcomes).enumerate() {
+        match outcome {
+            Ok(staged) => {
+                completed.insert(source, PreparedCopy { dest, staged });
             }
-            Ok(false) => {}
-            Err(error) => {
-                // These are private, uniquely named staging paths. Cleanup is
-                // best effort and does not claim unknown effects were undone.
-                let _ = std::fs::remove_file(&copy.temp);
-                first_error.get_or_insert_with(|| {
-                    vnfs::error::IndexedError::at(index, error).with_context("copy", source)
-                });
+            Err(e) if e.state() == vnfs::error::FailureState::NotAttempted => {}
+            Err(e) => {
+                return Err(vnfs::error::IndexedError::at(index, e.into_cause())
+                    .with_context("copy", source)
+                    .into_cause());
             }
         }
     }
-    match first_error {
-        Some(error) => {
-            // The command will not publish this failed batch. Release known
-            // completed staging files now; process exit may skip TLS Drop.
-            for (_, copy) in prepared.drain() {
-                let _ = std::fs::remove_file(copy.temp);
-            }
-            Err(error.into_cause())
-        }
-        None => Ok(copied),
-    }
+    *prepared = completed;
+    Ok(!prepared.is_empty())
 }
 
 fn prepare_server_copy_batch(
@@ -177,42 +145,40 @@ fn prepare_server_copy_batch(
     if !all_sources_independent() {
         return Ok(false);
     }
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
+    let groups = Mount::group_paths(sources, ResolvePath::Follow);
+    if !groups.errors.is_empty()
+        || groups.groups.len() != 1
+        || !groups.groups[0]
+            .mount_root()
+            .is_ok_and(|m| m.same_mount(&target_mount))
+    {
+        return Ok(false);
+    }
     let mut seen_names = HashSet::with_capacity(sources.len());
     let mut plans = Vec::with_capacity(sources.len());
     let mut pairs = Vec::with_capacity(sources.len());
-    let Ok(paths) = PathMapper::new(target_mount.mount_point()) else {
+    let Ok(mapped_target) = PathMapper::new(target_mount.mount_point())
+        .and_then(|paths| paths.map(target, ResolvePath::Follow))
+    else {
         return Ok(false);
     };
-    for (i, source) in sources.iter().enumerate() {
-        if !source.metadata().is_ok_and(|metadata| metadata.is_file()) {
-            return Ok(false);
-        }
-        let Some(source_mount) = nfs_mount(source) else {
-            return Ok(false);
-        };
-        if !source_mount.same_mount(&target_mount) || !readable_regular_file(source) {
+    for (source, mapped) in sources.iter().zip(groups.groups[0].paths()) {
+        if !source.symlink_metadata().is_ok_and(|m| m.is_file()) || !readable_regular_file(source) {
             return Ok(false);
         }
         let Some(name) = source.file_name() else {
             return Ok(false);
         };
         let dest = target.join(name);
-        if !seen_names.insert(name) || dest.exists() {
+        if !seen_names.insert(name)
+            || !dest
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
             return Ok(false);
         }
-        let temp = target.join(format!(".vfsi-cp-{}-{nonce}-{i}", std::process::id()));
-        let (Ok(mapped_source), Ok(mapped_temp)) = (
-            paths.map(source, ResolvePath::Follow),
-            paths.map(&temp, ResolvePath::NoFollow),
-        ) else {
-            return Ok(false);
-        };
-        pairs.push((mapped_source, mapped_temp));
-        plans.push((source.clone(), PreparedCopy { dest, temp }));
+        pairs.push((mapped.clone(), mapped_target.join(name)));
+        plans.push((source.clone(), dest));
     }
 
     CTX.with(|slot| {
@@ -457,14 +423,27 @@ pub fn try_copy(source: &Path, dest: &Path, source_size: u64) -> io::Result<Opti
         output.write_all(&contents)?;
         return Ok(Some("vfsi-client-read"));
     }
-    if source_size > MAX_PREFETCH_FILE_BYTES as u64
-        && configured_batch_bytes().is_none()
-        && !CTX.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .is_some_and(|context| context.prepared_copies.contains_key(source))
-        })
+    let prepared = CTX.with(|slot| slot.borrow_mut().as_mut()?.prepared_copies.remove(source));
+    if let Some(prepared) = prepared
+        && prepared.dest == dest
     {
+        // Linux NFS may reject RENAME_NOREPLACE. Publish via the same
+        // mount used for later chmod and stat, with an exclusive LINK.
+        prepared
+            .staged
+            .publish_with(|temp, _| {
+                let temp = dest.with_file_name(temp.file_name().expect("staged sibling"));
+                std::fs::hard_link(&temp, dest)
+                    .map_err(|e| vnfs::error::OpError::failed(e, None))?;
+                std::fs::remove_file(temp).map_err(|e| vnfs::error::OpError::unknown(e, None))
+            })
+            .map_err(vnfs::error::OpError::into_cause)?;
+        if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
+            eprintln!("[profile] cp_vfsi_method=batched_server_copy");
+        }
+        return Ok(Some("vfsi-batched-server-copy"));
+    }
+    if source_size > MAX_PREFETCH_FILE_BYTES as u64 && configured_batch_bytes().is_none() {
         if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") && nfs_mount(source).is_some() {
             eprintln!("[profile] cp_vfsi_method=kernel_large");
         }
@@ -492,19 +471,6 @@ pub fn try_copy(source: &Path, dest: &Path, source_size: u64) -> io::Result<Opti
             *slot = Some(context);
         }
         let ctx = slot.as_mut().expect("VFSI context initialized");
-        if let Some(prepared) = ctx.prepared_copies.remove(source) {
-            if prepared.dest == dest {
-                if let Err(error) = std::fs::rename(&prepared.temp, dest) {
-                    let _ = std::fs::remove_file(&prepared.temp);
-                    return Err(error);
-                }
-                if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
-                    eprintln!("[profile] cp_vfsi_method=batched_server_copy");
-                }
-                return Ok(Some("vfsi-batched-server-copy"));
-            }
-            let _ = std::fs::remove_file(prepared.temp);
-        }
         let Ok(source_path) = ctx.backend.paths().map(source, ResolvePath::Follow) else {
             return Ok(None);
         };
@@ -673,168 +639,59 @@ pub(super) mod tree;
 mod tests {
 
     #[test]
-    fn command_scope_cleans_unclaimed_staging() {
-        let root = tempfile::tempdir().unwrap();
-        let temp = root.path().join("staged");
-        std::fs::write(&temp, b"staged contents").unwrap();
-        {
-            let _batch = BatchGuard;
-            CTX.with(|slot| {
-                *slot.borrow_mut() = Some(Context {
-                    backend: Backend::Local {
-                        fs: Posix::new(root.path()).unwrap(),
-                        paths: PathMapper::new(root.path()).unwrap(),
-                    },
-                    prefetched: HashMap::from([(PathBuf::from("source"), b"contents".to_vec())]),
-                    prepared_copies: HashMap::from([(
-                        PathBuf::from("source"),
-                        PreparedCopy {
-                            dest: root.path().join("destination"),
-                            temp: temp.clone(),
-                        },
-                    )]),
-                });
-            });
-            assert!(temp.exists());
-        }
-        assert!(!temp.exists());
-        assert!(!root.path().join("destination").exists());
-        CTX.with(|slot| {
-            let slot = slot.borrow();
-            let context = slot.as_ref().unwrap();
-            assert!(context.prefetched.is_empty());
-            assert!(context.prepared_copies.is_empty());
-        });
-    }
-
-    #[test]
-    fn malformed_server_copy_reply_cleans_staging_without_publishing_or_fallback() {
-        let root = tempfile::tempdir().unwrap();
-        let temp = root.path().join("staging");
-        let dest = root.path().join("destination");
-        std::fs::write(&temp, b"copied once").unwrap();
-        std::fs::write(&dest, b"racing destination").unwrap();
-        let mut prepared = HashMap::new();
-        assert!(
-            retain_server_copies(
-                &mut prepared,
-                vec![(
-                    PathBuf::from("source"),
-                    PreparedCopy {
-                        dest: dest.clone(),
-                        temp: temp.clone()
-                    }
-                )],
-                Ok(vec![])
-            )
-            .is_err()
-        );
-        assert!(!temp.exists());
-        assert_eq!(std::fs::read(dest).unwrap(), b"racing destination");
-        assert!(prepared.is_empty());
-    }
-
-    #[test]
-    fn server_copy_only_unsubmitted_errors_allow_fallback() {
+    fn server_copy_failure_drops_all_successes_without_replay() {
         use vnfs::error::OpError;
-        assert!(server_copy_completed(Ok(())).unwrap());
-        assert!(
-            !server_copy_completed(Err(OpError::not_attempted(io::Error::from(
-                io::ErrorKind::Unsupported
-            ))))
-            .unwrap()
-        );
-        for unknown in [false, true] {
-            let cause = io::Error::from(io::ErrorKind::Unsupported);
-            let error = if unknown {
-                OpError::unknown(cause, None)
-            } else {
-                OpError::failed(cause, None)
-            };
-            assert!(server_copy_completed(Err(error)).is_err());
-        }
-    }
-
-    #[test]
-    fn server_copy_failure_cleans_nonprefix_successes_without_fallback() {
-        use vnfs::error::OpError;
-        for unknown in [false, true] {
+        use vnfs::files::VfsiExt;
+        for error in [
+            None,
+            Some(OpError::failed(io::ErrorKind::Unsupported.into(), None)),
+            Some(OpError::unknown(io::ErrorKind::TimedOut.into(), None)),
+        ] {
             let root = tempfile::tempdir().unwrap();
-            let plans: Vec<_> = (0..3)
-                .map(|index| {
-                    let source = PathBuf::from(format!("source-{index}"));
-                    let temp = root.path().join(format!("staged-{index}"));
-                    std::fs::write(&temp, b"completed once").unwrap();
-                    (
-                        source,
-                        PreparedCopy {
-                            dest: root.path().join(format!("target-{index}")),
-                            temp,
-                        },
-                    )
-                })
+            std::fs::write(root.path().join("src"), b"completed once").unwrap();
+            let fs = Posix::new(root.path()).unwrap();
+            let mut outcomes = fs.vstage_copy(&[("src", "a"), ("src", "c")]).unwrap();
+            assert!(outcomes.iter().all(Result::is_ok));
+            if let Some(e) = error {
+                outcomes.insert(1, Err(e));
+            } // Otherwise exercise malformed reply length.
+            let plans = ["a", "b", "c"]
+                .into_iter()
+                .map(|dest| (PathBuf::from("src"), PathBuf::from(dest)))
                 .collect();
             let mut prepared = HashMap::new();
-            let cause = io::Error::from(io::ErrorKind::Unsupported);
-            let error = if unknown {
-                OpError::unknown(cause, None)
-            } else {
-                OpError::failed(cause, None)
-            };
-            assert!(
-                retain_server_copies(&mut prepared, plans, Ok(vec![Ok(()), Err(error), Ok(())]))
-                    .is_err()
-            );
+            assert!(retain_server_copies(&mut prepared, plans, Ok(outcomes)).is_err());
             assert!(prepared.is_empty());
-            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
         }
     }
 
     #[test]
     fn server_copy_rejection_and_unsubmitted_siblings_keep_safe_fallback() {
-        use vnfs::error::OpError;
-        let root = tempfile::tempdir().unwrap();
-        let plans = || {
-            (0..2)
-                .map(|index| {
-                    (
-                        PathBuf::from(format!("source-{index}")),
-                        PreparedCopy {
-                            dest: root.path().join(format!("target-{index}")),
-                            temp: root.path().join(format!("staged-{index}")),
-                        },
-                    )
-                })
-                .collect()
-        };
+        let plans = || vec![("a".into(), "dst-a".into()), ("b".into(), "dst-b".into())];
         let mut prepared = HashMap::new();
         assert!(
             !retain_server_copies(
                 &mut prepared,
                 plans(),
-                Err(io::Error::other("rejected before dispatch"))
+                Err(io::ErrorKind::Unsupported.into())
             )
             .unwrap()
         );
-        assert!(prepared.is_empty());
         assert!(
             retain_server_copies(
                 &mut prepared,
                 plans(),
                 Ok(vec![
-                    Err(OpError::not_attempted(io::Error::from(
-                        io::ErrorKind::Unsupported
-                    ))),
+                    Err(vnfs::error::OpError::not_attempted(
+                        io::ErrorKind::Unsupported.into()
+                    )),
                     Ok(())
                 ])
             )
             .unwrap()
         );
-        assert_eq!(
-            prepared.keys().collect::<Vec<_>>(),
-            [&PathBuf::from("source-1")]
-        );
-        assert!(retain_server_copies(&mut prepared, plans(), Ok(vec![Ok(())])).is_err());
+        assert_eq!(prepared.keys().collect::<Vec<_>>(), [&PathBuf::from("b")]);
     }
 
     use super::*;
