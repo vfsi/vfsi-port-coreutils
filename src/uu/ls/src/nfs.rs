@@ -13,7 +13,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::config::{Config, Dereference, Sort};
-use crate::meta::{LsDirEntry, LsReadDir};
+#[cfg(test)]
+use crate::meta::LsDirEntry;
+use crate::meta::LsReadDir;
 use uucore::vnfs::Session as Backend;
 use uucore::vnfs::{NfsMount, nfs_mount};
 
@@ -110,24 +112,6 @@ fn context_for<'a>(
     Ok(slot.as_mut().expect("connected above"))
 }
 
-fn kernel_listing(path: &Path, entries: Vec<DirEntry>) -> LsReadDir {
-    let entries = entries
-        .into_iter()
-        .map(|entry| {
-            let name = entry
-                .file_name()
-                .expect("validated directory entry")
-                .to_owned();
-            LsDirEntry::Vf {
-                path: path.join(&name),
-                name,
-                entry,
-            }
-        })
-        .collect();
-    LsReadDir::from_vf(entries)
-}
-
 /// Open `path` for listing through the vectorized backend when applicable.
 /// Returns `Ok(None)` when the path is not NFS-mounted or the backend is off.
 pub fn try_open_vf(path: &Path, config: &Config) -> io::Result<Option<LsReadDir>> {
@@ -148,7 +132,7 @@ pub fn try_open_vf(path: &Path, config: &Config) -> io::Result<Option<LsReadDir>
             Err(error) => return Err(error),
         };
 
-        Ok(Some(kernel_listing(path, entries)))
+        Ok(Some(LsReadDir::from_vf(entries)))
     })
 }
 
@@ -168,13 +152,12 @@ fn ctx_open_many(
             .take(kernel_dirs.len())
             .collect();
     };
-    kernel_dirs
-        .iter()
-        .zip(listings)
-        .map(|(path, listing)| {
+    listings
+        .into_iter()
+        .map(|listing| {
             listing
                 .ok()
-                .map(|listing| kernel_listing(path, listing.entries))
+                .map(|listing| LsReadDir::from_vf(listing.entries))
         })
         .collect()
 }
@@ -389,8 +372,8 @@ mod tests {
         let mut out = Vec::new();
         if let Some(rd) = rd {
             for e in rd {
-                if let Ok(LsDirEntry::Vf { name, .. }) = e {
-                    out.push(name.to_string_lossy().into_owned());
+                if let Ok(LsDirEntry::Vf(entry)) = e {
+                    out.push(entry.file_name().unwrap().to_string_lossy().into_owned());
                 }
             }
         }
@@ -541,10 +524,10 @@ mod tests {
         assert_eq!(results.len(), 2);
         for result in &mut results {
             let entry = result.as_mut().unwrap().next().unwrap().unwrap();
-            let LsDirEntry::Vf { name, entry, .. } = entry else {
+            let LsDirEntry::Vf(entry) = entry else {
                 panic!("expected a vnfs entry");
             };
-            assert_eq!(name, "item");
+            assert_eq!(entry.file_name().unwrap(), "item");
             let metadata = crate::meta::LsMeta::Vf(entry.attrs().clone());
             assert_eq!(metadata.len(), Some(5));
             assert!(metadata.mode() != 0);

@@ -1447,8 +1447,11 @@ fn collect_directory_entries<O: LsOutput>(
                 }
             }
             #[cfg(all(feature = "vnfs", target_os = "linux"))]
-            Ok(LsDirEntry::Vf { path, name, entry }) => {
-                if display::should_display(name.as_os_str(), config) {
+            Ok(LsDirEntry::Vf(entry)) => {
+                let name = entry.file_name().expect("validated directory entry");
+                if display::should_display(name, config) {
+                    let path = dir.join(name);
+                    let name = name.to_owned();
                     entries.push(PathData::from_vf(path, name, entry, config));
                 }
             }

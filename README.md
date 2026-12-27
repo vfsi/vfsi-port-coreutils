@@ -39,7 +39,7 @@ Minimal compatible glibc version is same with ubuntu-latest runner. Use `coreuti
 
 ## VFSI port
 
-The optional dependency uses `vnfs` 0.0.58 from crates.io for mount grouping,
+The optional dependency uses `vnfs` 0.0.59 from crates.io for mount grouping,
 operand mapping and directory traversal.
 
 This branch adds opt-in mounted-NFS acceleration with the `vnfs` feature and
@@ -56,7 +56,8 @@ the distinct unlink and directory-removal rules.
 
 `cp` prefetches files up to 1 MiB each under an aggregate memory budget. Larger
 sources use the kernel copy path by default. Mixed batches can still prefetch
-their smaller sources. Setting `VNFS_CP_BATCH_BYTES` explicitly selects the
+their smaller sources even if a sibling metadata lookup fails.
+Setting `VNFS_CP_BATCH_BYTES` explicitly selects the
 aggregate-only policy. A zero budget disables prefetch. Sparse sources under
 `--sparse=auto` use the kernel copy path to preserve holes.
 

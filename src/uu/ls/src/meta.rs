@@ -8,13 +8,9 @@
 //! vectorized filesystem backend. This keeps the output layer independent of
 //! how each entry's attributes were obtained.
 
-#[cfg(all(feature = "vnfs", target_os = "linux"))]
-use std::ffi::OsString;
 use std::fs::DirEntry;
 use std::io;
 use std::path::Path;
-#[cfg(all(feature = "vnfs", target_os = "linux"))]
-use std::path::PathBuf;
 #[cfg(any(unix, all(feature = "vnfs", target_os = "linux")))]
 use std::time::Duration;
 use std::time::SystemTime;
@@ -319,11 +315,7 @@ impl LsMeta {
 pub enum LsDirEntry {
     Std(DirEntry),
     #[cfg(all(feature = "vnfs", target_os = "linux"))]
-    Vf {
-        path: PathBuf,
-        name: OsString,
-        entry: vnfs::directory::DirEntry,
-    },
+    Vf(vnfs::directory::DirEntry),
 }
 
 /// A directory listing source that abstracts `std::fs::read_dir` over the
@@ -335,7 +327,7 @@ pub struct LsReadDir {
 enum LsReadDirInner {
     Std(std::fs::ReadDir),
     #[cfg(all(feature = "vnfs", target_os = "linux"))]
-    Vf(std::vec::IntoIter<LsDirEntry>),
+    Vf(std::vec::IntoIter<vnfs::directory::DirEntry>),
 }
 
 impl LsReadDir {
@@ -346,7 +338,7 @@ impl LsReadDir {
     }
 
     #[cfg(all(feature = "vnfs", target_os = "linux"))]
-    pub fn from_vf(entries: Vec<LsDirEntry>) -> Self {
+    pub fn from_vf(entries: Vec<vnfs::directory::DirEntry>) -> Self {
         Self {
             inner: LsReadDirInner::Vf(entries.into_iter()),
         }
@@ -360,7 +352,7 @@ impl Iterator for LsReadDir {
         match &mut self.inner {
             LsReadDirInner::Std(rd) => rd.next().map(|r| r.map(LsDirEntry::Std)),
             #[cfg(all(feature = "vnfs", target_os = "linux"))]
-            LsReadDirInner::Vf(it) => it.next().map(Ok),
+            LsReadDirInner::Vf(it) => it.next().map(|entry| Ok(LsDirEntry::Vf(entry))),
         }
     }
 }

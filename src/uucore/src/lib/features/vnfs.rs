@@ -101,17 +101,16 @@ impl Session {
         }
     }
 
-    pub fn attrs_nofollow(
+    pub fn attrs_nofollow_each(
         &self,
         paths: &[PathBuf],
         fields: Attributes,
-    ) -> io::Result<Vec<vnfs::directory::Attrs>> {
+    ) -> vnfs::EachResult<vnfs::directory::Attrs> {
         let options = vnfs::directory::AttrsOptions::nofollow(fields).require_all();
         match self {
-            Self::Dummy { fs, .. } => fs.vattrs_with(paths, options),
-            Self::Nfs { session, .. } => session.fs().vattrs_with(paths, options),
+            Self::Dummy { fs, .. } => fs.vattrs_each(paths, options),
+            Self::Nfs { session, .. } => session.fs().vattrs_each(paths, options),
         }
-        .map_err(vnfs::error::IndexedError::into_cause)
     }
 
     fn listing_options(fields: Attributes) -> ListDirOptions {

@@ -269,13 +269,21 @@ fn traverse_pages(
             let position = directories[parent].entries;
             directories[parent].entries += 1;
             let (path, attrs) = entry.into_parts();
-            let rendered = paths.render(&path)?;
-            let name = rendered.file_name().map(|n| n.to_string_lossy());
-            let excluded = options.excludes.iter().any(|pattern| {
-                pattern.matches(&rendered.to_string_lossy())
-                    || name.as_deref().is_some_and(|n| pattern.matches(n))
-            });
-            if excluded {
+            // Totals-only runs never display file paths. Validate them without
+            // allocating a second path per file, including deferred hard links.
+            let rendered = if attrs.is_dir() || options.all || !options.excludes.is_empty() {
+                paths.render(&path)?
+            } else {
+                paths.relative(&path)?;
+                PathBuf::new()
+            };
+            if !options.excludes.is_empty() && {
+                let full = rendered.to_string_lossy();
+                let name = rendered.file_name().map(|n| n.to_string_lossy());
+                options.excludes.iter().any(|pattern| {
+                    pattern.matches(&full) || name.as_deref().is_some_and(|n| pattern.matches(n))
+                })
+            } {
                 if options.verbose {
                     output.started = true;
                     println!(

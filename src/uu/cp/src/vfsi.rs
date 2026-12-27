@@ -369,11 +369,13 @@ fn prefetch_regular_files(
         .paths()
         .map_many(sources, ResolvePath::NoFollow)
         .map_err(vnfs::error::IndexedError::into_cause)?;
-    let attrs = backend.attrs_nofollow(&paths, Attributes::MODE | Attributes::SIZE)?;
+    let attrs = backend.attrs_nofollow_each(&paths, Attributes::MODE | Attributes::SIZE)?;
     let mut remaining = budget;
     let mut selected = Vec::new();
     let mut operands = Vec::new();
     for ((source, path), attrs) in sources.iter().zip(paths).zip(attrs) {
+        // Let cp diagnose failed operands in order without losing eligible siblings.
+        let Ok(attrs) = attrs else { continue };
         if !attrs.is_file() {
             continue;
         }
@@ -1139,6 +1141,17 @@ mod tests {
         assert_eq!(cached[&sources[0]], b"abc");
         assert_eq!(cached[&sources[2]], b"defg");
         assert!(!cached.contains_key(&sources[1]));
+        let missing = root.path().join("missing");
+        assert_eq!(
+            prefetch_regular_files(
+                &backend,
+                &[&sources[0], &missing, &sources[2]],
+                7,
+                MAX_PREFETCH_FILE_BYTES,
+            )
+            .unwrap(),
+            cached
+        );
         // An oversized input leaves budget available for its small siblings.
         let mixed = [&sources[3], &sources[0], &sources[2]].map(PathBuf::clone);
         assert_eq!(
