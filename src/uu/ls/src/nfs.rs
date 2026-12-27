@@ -16,8 +16,8 @@ use crate::config::{Config, Dereference, Sort};
 #[cfg(test)]
 use crate::meta::LsDirEntry;
 use crate::meta::LsReadDir;
+use uucore::vnfs::NfsMount;
 use uucore::vnfs::Session as Backend;
-use uucore::vnfs::{NfsMount, nfs_mount};
 
 use vnfs::directory::{Attributes, DirEntry};
 use vnfs::files::VfsiExt;
@@ -173,56 +173,31 @@ pub fn try_open_many_vf(
     if !uucore::vnfs::is_enabled() || dirs.len() < 2 || !can_read_vf_metadata(config) {
         return Ok(None);
     }
-    let groups = group_mounts(
-        dirs.iter().map(|path| nfs_mount(path)),
-        NfsMount::same_mount,
-    );
+    let groups = NfsMount::group_paths(dirs, ResolvePath::Follow).groups;
     if groups.is_empty() {
         return Ok(None);
     }
     CTX.with(|c| {
         let mut ctx = c.borrow_mut();
         let fields = attr_mask(config);
-        let mut out: Vec<Option<LsReadDir>> = Vec::new();
-        for (mount, indices) in groups {
-            let Ok(mount) = mount.into_mount_root() else {
+        let mut out = Vec::new();
+        for group in groups {
+            let Ok(mount) = group.mount_root() else {
                 continue;
             };
-            let ctx = context_for(&mut ctx, &mount)?;
-            if indices.len() == dirs.len() {
+            let Ok(ctx) = context_for(&mut ctx, &mount) else {
+                continue;
+            };
+            if group.indices().len() == dirs.len() {
                 return Ok(Some(ctx_open_many(ctx, dirs, fields)));
             }
-            let grouped: Vec<&Path> = indices.iter().map(|&i| dirs[i]).collect();
-            let listings = ctx_open_many(ctx, &grouped, fields);
+            let grouped: Vec<_> = group.indices().iter().map(|&i| dirs[i]).collect();
             out.resize_with(dirs.len(), || None);
-            for (index, listing) in indices.into_iter().zip(listings) {
-                out[index] = listing;
-            }
+            group.scatter(ctx_open_many(ctx, &grouped, fields), &mut out)?;
         }
         out.resize_with(dirs.len(), || None);
         Ok(Some(out))
     })
-}
-
-fn group_mounts<M>(
-    mounts: impl IntoIterator<Item = Option<M>>,
-    same: impl Fn(&M, &M) -> bool,
-) -> Vec<(M, Vec<usize>)> {
-    let mut groups: Vec<(M, Vec<usize>)> = Vec::new();
-    for (index, mount) in mounts.into_iter().enumerate() {
-        let Some(mount) = mount else {
-            continue;
-        };
-        if let Some((_, indices)) = groups
-            .iter_mut()
-            .find(|(candidate, _)| same(candidate, &mount))
-        {
-            indices.push(index);
-        } else {
-            groups.push((mount, vec![index]));
-        }
-    }
-    groups
 }
 
 pub(crate) enum WalkOutcome {
@@ -457,19 +432,6 @@ mod tests {
             assert!(mask.contains(required), "missing {required:?} in {mask:?}");
             assert!(!mask.intersects(absent), "unneeded attributes in {mask:?}");
         }
-    }
-
-    #[test]
-    fn groups_mixed_mounts_and_duplicates_without_losing_original_indices() {
-        let mount = ("a", "/export", "/mnt/a");
-        let other = ("a", "/export", "/mnt/b");
-        assert_eq!(
-            group_mounts(
-                [None, Some(mount), Some(other), Some(mount), None],
-                |a, b| a == b
-            ),
-            [(mount, vec![1, 3]), (other, vec![2])]
-        );
     }
 
     #[test]

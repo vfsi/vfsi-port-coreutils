@@ -1911,8 +1911,6 @@ dependencies = [
 [[package]]
 name = "nfsv41-sys"
 version = "0.1.31"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b77e92f270f98a3a9444af2c25b0c268aba7ab2aaeb73cce456d5160edc4c8f8"
 dependencies = [
  "bindgen",
  "cc",
@@ -4613,8 +4611,6 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vfsi-core"
 version = "0.8.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fdc6ad99c543742e76751936e26a05f9f1a022fa4c93d9a4d76908c1c83cd967"
 dependencies = [
  "bitflags",
  "libc",
@@ -4623,8 +4619,6 @@ dependencies = [
 [[package]]
 name = "vfsi-nfs"
 version = "0.8.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e5e91f0cd110fecd67ccaac378ae9369615716e02e5c6f5d964ddfdd6a5753d"
 dependencies = [
  "bitfields",
  "libc",
@@ -4637,8 +4631,6 @@ dependencies = [
 [[package]]
 name = "vfsi-posix"
 version = "0.8.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35c633c189b000426169e48592d620fe132cd0991c7b06bc48278110d8fae687"
 dependencies = [
  "libc",
  "vfsi-core",
@@ -4648,8 +4640,6 @@ dependencies = [
 [[package]]
 name = "vfsi-sync"
 version = "0.8.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fec574b38b97f9153cda5bae0d5dfc0e7e20308b97951da57dafb0576c9b5c7"
 dependencies = [
  "libc",
  "vfsi-core",
@@ -4658,8 +4648,6 @@ dependencies = [
 [[package]]
 name = "vnfs"
 version = "0.0.59"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd3add4cb675cc6325bb9049e523aa74d9aeb62ab24d43f10e962fb8f70e26eb"
 dependencies = [
  "bitfields",
  "libc",

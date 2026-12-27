@@ -279,81 +279,70 @@ pub fn prepare_batch(
     }
 
     let mut seen = HashSet::new();
-    let mut selected = Vec::new();
-    let mut parents = HashMap::new();
-    let mut selected_mount: Option<Mount> = None;
-    for source in sources {
-        if !seen.insert(source) {
+    let unique: Vec<_> = sources
+        .iter()
+        .filter(|p| seen.insert(p.as_path()))
+        .collect();
+    let parents: Vec<_> = unique.iter().map(|p| stream_parent(p)).collect();
+    let groups = Mount::group_paths(&parents, ResolvePath::Follow);
+    let mut remaining = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let mut cached = HashMap::new();
+    for group in groups.groups {
+        if remaining == 0 {
+            break;
+        }
+        if group.indices().len() < 2 {
             continue;
         }
-        let parent = stream_parent(source);
-        let mount = parents
-            .entry(parent)
-            .or_insert_with(|| uucore::vnfs::nfs_mount(parent));
-        let Some(mount) = mount.as_ref() else {
-            continue;
-        };
-        if selected_mount
-            .as_ref()
-            .is_some_and(|chosen| !chosen.same_mount(mount))
+        let selected: Vec<_> = group
+            .indices()
+            .iter()
+            .map(|&i| unique[i].as_path())
+            .collect();
+        if configured_budget.is_none()
+            && selected.len() == 2
+            && selected.iter().any(|path| {
+                path.symlink_metadata()
+                    .is_ok_and(|m| !m.is_file() || m.len() > MAX_PREFETCH_FILE_BYTES as u64)
+            })
         {
             continue;
         }
-        selected_mount.get_or_insert_with(|| mount.clone());
-        selected.push(source.as_path());
-    }
-    if selected.len() < 2 {
-        return Ok(());
-    }
-    // A pair cannot prefetch if either operand is already known to be
-    // ineligible. Reuse kernel metadata for this check before connecting.
-    if configured_budget.is_none()
-        && selected.len() == 2
-        && selected.iter().any(|path| {
-            path.symlink_metadata().is_ok_and(|metadata| {
-                !metadata.is_file() || metadata.len() > MAX_PREFETCH_FILE_BYTES as u64
-            })
-        })
-    {
-        return Ok(());
-    }
-    let Ok(mount) = selected_mount
-        .expect("selected VFSI sources have a mount")
-        .into_mount_root()
-    else {
-        return Ok(());
-    };
-    if !all_sources_independent() {
-        return Ok(());
-    }
-
-    CTX.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.as_ref().is_none_or(|ctx| !ctx.backend.matches(&mount)) {
-            let Ok(context) = make_context(mount) else {
-                return Ok(());
-            };
-            *slot = Some(context);
-        }
-        let ctx = slot.as_mut().expect("VFSI context initialized");
-        let Ok(prefetched) = prefetch_regular_files(
-            &ctx.backend,
-            &selected,
-            usize::try_from(max_bytes).unwrap_or(usize::MAX),
-            max_file_bytes,
-        ) else {
-            return Ok(());
+        let Ok(mount) = group.mount_root() else {
+            continue;
         };
-        if !prefetched.is_empty() && std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
-            let prefetched_files = prefetched.len();
-            let prefetched_bytes = prefetched.values().map(Vec::len).sum::<usize>();
+        if !all_sources_independent() {
+            return Ok(());
+        }
+        let result = CTX.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_none_or(|ctx| !ctx.backend.matches(&mount)) {
+                *slot = Some(make_context(mount)?);
+            }
+            let ctx = slot.as_ref().expect("initialized above");
+            prefetch_regular_files(&ctx.backend, &selected, remaining, max_file_bytes)
+        });
+        if let Ok(files) = result {
+            remaining -= files.values().map(Vec::len).sum::<usize>();
+            cached.extend(files);
+        }
+    }
+    if !cached.is_empty() {
+        if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
             eprintln!(
-                "[profile] cp_prefetch_files={prefetched_files} cp_prefetch_bytes={prefetched_bytes}"
+                "[profile] cp_prefetch_files={} cp_prefetch_bytes={}",
+                cached.len(),
+                cached.values().map(Vec::len).sum::<usize>()
             );
         }
-        ctx.prefetched = prefetched;
-        Ok(())
-    })
+        CTX.with(|slot| {
+            slot.borrow_mut()
+                .as_mut()
+                .expect("prefetch session")
+                .prefetched = cached
+        });
+    }
+    Ok(())
 }
 
 fn prefetch_regular_files(
@@ -529,9 +518,13 @@ pub fn try_copy(source: &Path, dest: &Path, source_size: u64) -> io::Result<Opti
             .as_ref()
             .is_none_or(|ctx| !ctx.backend.matches(&source_mount))
         {
-            let Ok(context) = make_context(source_mount.clone()) else {
+            let Ok(mut context) = make_context(source_mount.clone()) else {
                 return Ok(None);
             };
+            // Cached bytes belong to the command, including other mounts.
+            if let Some(old) = slot.as_mut() {
+                context.prefetched = std::mem::take(&mut old.prefetched);
+            }
             *slot = Some(context);
         }
         let ctx = slot.as_mut().expect("VFSI context initialized");
