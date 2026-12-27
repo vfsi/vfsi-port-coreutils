@@ -90,7 +90,7 @@ and allows 30 seconds per RPC.
 This cannot prevent replacement by another directory or hard link. Do not
 enable it when other writers can change the source or destination namespace.
 Duplicate output names, overlapping inputs and outputs, link conflicts,
-special files, sparse files detected in automatic mode and
+special files, detected sparse files and
 unsupported options use the normal copy path. Once the build starts, errors
 can leave partial files and the copy is never replayed.
 
@@ -103,6 +103,10 @@ it publishes the completed file by creating a hard link through the kernel
 mount. A racing destination is never replaced by this publication. Skipped
 stages are discarded. Failed or uncertain copies stop the batch without
 replay. A crash or an ambiguous reply may leave a private file behind.
+
+Both staged and recursive server copies require `--sparse=auto` and
+`--reflink=auto` (the defaults). The server controls whether it creates holes
+or shares extents.
 
 Use only with a trusted, stable directory and hard-link support. The direct
 client and the kernel do not share cached data or metadata.

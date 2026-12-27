@@ -105,6 +105,12 @@ fn configured_batch_bytes() -> Option<u64> {
     std::env::var("VNFS_CP_BATCH_BYTES").ok()?.parse().ok()
 }
 
+// NFS COPY leaves hole creation and extent sharing to the server.
+fn server_copy_options(options: &super::Options) -> bool {
+    options.sparse_mode == super::SparseMode::Auto
+        && options.reflink_mode == super::ReflinkMode::Auto
+}
+
 fn server_copy_enabled() -> bool {
     // Direct COPY followed by kernel metadata does not share caches.
     // Keep this experimental path explicit until coherent publication exists.
@@ -232,7 +238,7 @@ fn prepare_server_copy_batch(
 pub fn prepare_batch(
     sources: &[PathBuf],
     target: &Path,
-    flat_destinations: bool,
+    options: &super::Options,
     is_independent: impl Fn(&Path) -> bool,
 ) -> io::Result<()> {
     const DEFAULT_BATCH_BYTES: u64 = 64 * 1024 * 1024;
@@ -247,7 +253,8 @@ pub fn prepare_batch(
         || *independent.get_or_insert_with(|| sources.iter().all(|source| is_independent(source)));
     // Server staging constructs flat paths under target. Prefetch can still
     // serve the actual destination even when --parents preserves its hierarchy.
-    if flat_destinations
+    if !options.parents
+        && server_copy_options(options)
         && prepare_server_copy_batch(sources, target, &mut all_sources_independent)?
     {
         return Ok(());
@@ -684,6 +691,22 @@ mod tests {
             sparse_mode: super::super::SparseMode::Never,
             cli_dereference: true,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn server_copy_requires_automatic_allocation_policies() {
+        use crate::{Options, ReflinkMode, SparseMode};
+        let mut options = Options::default();
+        assert!(server_copy_options(&options));
+        for mode in [SparseMode::Never, SparseMode::Always] {
+            options.sparse_mode = mode;
+            assert!(!server_copy_options(&options));
+        }
+        options.sparse_mode = SparseMode::Auto;
+        for mode in [ReflinkMode::Never, ReflinkMode::Always] {
+            options.reflink_mode = mode;
+            assert!(!server_copy_options(&options));
         }
     }
 

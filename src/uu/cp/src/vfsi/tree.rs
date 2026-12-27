@@ -5,7 +5,7 @@
 
 //! Recursive copies of independent, stable trees on one NFSv4.2 mount.
 use super::{PathMapper, ResolvePath, plain_options};
-use crate::{ClobberMode, Options, OverwriteMode, Preserve, SparseMode};
+use crate::{ClobberMode, Options, OverwriteMode, Preserve};
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -92,6 +92,7 @@ pub(crate) fn try_tree(
 ) -> Option<io::Result<()>> {
     if !options.recursive
         || !plain_options(options)
+        || !super::server_copy_options(options)
         || options.dereference(true)
         || !Policy::supported(options)
         || std::env::var("VNFS_IMPL").as_deref() != Ok("nfs")
@@ -162,14 +163,7 @@ pub(crate) fn try_tree(
     if !fs.capabilities().ok()?.contains(Capabilities::SERVER_COPY) {
         return None;
     }
-    copy_trees(
-        fs,
-        &roots,
-        &to,
-        parent && !policy.exact,
-        options.sparse_mode,
-        policy,
-    )
+    copy_trees(fs, &roots, &to, parent && !policy.exact, policy)
 }
 
 fn plain_directory(source: &Path) -> bool {
@@ -316,7 +310,6 @@ fn copy_trees(
     sources: &[PathBuf],
     target: &Path,
     parent: bool,
-    sparse: SparseMode,
     policy: Policy<'_>,
 ) -> Option<io::Result<()>> {
     let DestinationPlan {
@@ -335,10 +328,7 @@ fn copy_trees(
     let mut overwritten = HashSet::new();
     let mut remaining_files = MAX_FILES;
     let mut entries = 0;
-    let mut fields = Attributes::MODE;
-    if sparse != SparseMode::Never {
-        fields |= Attributes::SIZE | Attributes::BLOCKS;
-    }
+    let mut fields = Attributes::MODE | Attributes::SIZE | Attributes::BLOCKS;
     if policy.times {
         fields |= Attributes::ATIME | Attributes::MTIME;
     }
@@ -384,9 +374,8 @@ fn copy_trees(
                     return Err(unsupported());
                 }
             } else if a.is_file()
-                && (sparse == SparseMode::Never
-                    || a.blocks().ok_or_else(unsupported)?
-                        >= a.len().ok_or_else(unsupported)?.div_ceil(512))
+                && a.blocks().ok_or_else(unsupported)?
+                    >= a.len().ok_or_else(unsupported)?.div_ceil(512)
             {
                 if !old.is_empty() {
                     source_ids.insert(identity(a)?);
@@ -434,13 +423,8 @@ mod tests {
             net::UnixListener,
         },
     };
-    fn copy_tree(
-        fs: &impl VfsiExt,
-        from: &Path,
-        to: &Path,
-        sparse: SparseMode,
-    ) -> Option<io::Result<()>> {
-        copy_trees(fs, &[from.to_owned()], to, false, sparse, Policy::default())
+    fn copy_tree(fs: &impl VfsiExt, from: &Path, to: &Path) -> Option<io::Result<()>> {
+        copy_trees(fs, &[from.to_owned()], to, false, Policy::default())
     }
     #[test]
     fn source_basename_survives_trailing_separators() {
@@ -503,16 +487,9 @@ mod tests {
         };
         let paths = PathMapper::new(dir.path()).unwrap();
         let policy = Policy::from_options(&options, &paths);
-        copy_trees(
-            &client,
-            &["src".into()],
-            Path::new("dest"),
-            false,
-            SparseMode::Auto,
-            policy,
-        )
-        .unwrap()
-        .unwrap();
+        copy_trees(&client, &["src".into()], Path::new("dest"), false, policy)
+            .unwrap()
+            .unwrap();
         for name in ["dest", "dest/sub", "dest/sub/data", "dest/sub/new"] {
             let m = fs::metadata(path(name)).unwrap();
             assert_eq!(m.modified().unwrap(), stamp, "{name}");
@@ -549,7 +526,6 @@ mod tests {
                 &["src".into()],
                 Path::new("dest"),
                 true,
-                SparseMode::Auto,
                 Policy {
                     times: true,
                     skip,
@@ -585,7 +561,6 @@ mod tests {
                 &["one".into(), "two".into()],
                 Path::new("dest"),
                 true,
-                SparseMode::Auto,
                 Policy {
                     links: true,
                     skip,
@@ -612,16 +587,9 @@ mod tests {
             fs::write(dir.path().join(name).join("data"), name).unwrap();
         }
         for group in [vec!["one".into()], vec!["two".into(), "three".into()]] {
-            copy_trees(
-                &client,
-                &group,
-                Path::new("dest"),
-                true,
-                SparseMode::Auto,
-                Policy::default(),
-            )
-            .unwrap()
-            .unwrap();
+            copy_trees(&client, &group, Path::new("dest"), true, Policy::default())
+                .unwrap()
+                .unwrap();
         }
         for name in ["one", "two", "three"] {
             assert_eq!(
@@ -655,7 +623,6 @@ mod tests {
                 &["src".into()],
                 Path::new("dest"),
                 true,
-                SparseMode::Auto,
                 Policy {
                     skip,
                     ..Policy::default()
@@ -688,14 +655,7 @@ mod tests {
         fs::write(dir.path().join("a/src/new"), b"new").unwrap();
         let dest = dir.path().join("dest/src");
         let plan = |sources: &[PathBuf], target: &str| {
-            copy_trees(
-                &client,
-                sources,
-                Path::new(target),
-                true,
-                SparseMode::Auto,
-                Policy::default(),
-            )
+            copy_trees(&client, sources, Path::new(target), true, Policy::default())
         };
         assert!(plan(&["a/src".into(), "b/src".into()], "dest").is_none());
         assert!(plan(&["a/src".into()], "a/src").is_none());
@@ -718,7 +678,7 @@ mod tests {
         fs::write(src.join("a:b"), b"body").unwrap();
         fs::set_permissions(src.join("a:b"), fs::Permissions::from_mode(0o751)).unwrap();
         symlink("../missing", src.join("dangling")).unwrap();
-        let copy = || copy_tree(&fs, Path::new("src"), Path::new("dst"), SparseMode::Auto);
+        let copy = || copy_tree(&fs, Path::new("src"), Path::new("dst"));
         copy().unwrap().unwrap();
         let dst = dir.path().join("dst");
         assert_eq!(fs::read(dst.join("a:b")).unwrap(), b"body");
@@ -746,7 +706,7 @@ mod tests {
         if fs::File::open(&file).is_ok() {
             return; // Privileged test runner.
         }
-        assert!(copy_tree(&fs, Path::new("src"), Path::new("dst"), SparseMode::Auto).is_none());
+        assert!(copy_tree(&fs, Path::new("src"), Path::new("dst")).is_none());
         assert!(!dir.path().join("dst").exists());
     }
 
@@ -757,7 +717,7 @@ mod tests {
         fs::create_dir(dir.path().join("src")).unwrap();
         fs::write(dir.path().join("src/regular"), b"body").unwrap();
         let _listener = UnixListener::bind(dir.path().join("src/socket")).unwrap();
-        assert!(copy_tree(&fs, Path::new("src"), Path::new("dst"), SparseMode::Auto).is_none());
+        assert!(copy_tree(&fs, Path::new("src"), Path::new("dst")).is_none());
         assert!(!dir.path().join("dst").exists());
     }
 }
