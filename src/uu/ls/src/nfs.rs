@@ -490,7 +490,7 @@ mod tests {
                 panic!("expected a vnfs entry");
             };
             assert_eq!(entry.file_name().unwrap(), "item");
-            let metadata = crate::meta::LsMeta::Vf(entry.attrs().clone());
+            let metadata = crate::meta::LsMeta::from(entry.attrs().clone());
             assert_eq!(metadata.len(), Some(5));
             assert!(metadata.mode() != 0);
             assert!(metadata.nlink() >= 1);

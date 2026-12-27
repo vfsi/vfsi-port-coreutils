@@ -829,14 +829,12 @@ impl<'a> PathData<'a> {
     /// Convert this [`PathData`] to an [`EntryInfo`] for programmatic access
     pub fn to_entry_info(&self, config: &Config) -> EntryInfo {
         let native_file_type = self.cached_file_type().and_then(|kind| kind.native);
-        let metadata = match self.metadata() {
-            Some(LsMeta::Std(metadata)) => Some(metadata.clone()),
-            // Programmatic callers expect complete std metadata. The text
-            // formatter uses the cached VFSI fields through write_entries.
-            #[cfg(all(feature = "vnfs", target_os = "linux"))]
-            Some(LsMeta::Vf(_)) => self.read_native_metadata(),
-            None => None,
-        };
+        // Programmatic callers need complete native metadata.
+        let metadata = self.metadata().and_then(|m| {
+            m.as_std_metadata()
+                .cloned()
+                .or_else(|| self.read_native_metadata())
+        });
         EntryInfo {
             path: self.p_buf.clone().into_owned(),
             display_name: self.display_name().to_os_string(),
@@ -881,7 +879,7 @@ impl<'a> PathData<'a> {
                     && let Ok(metadata) = p_buf.metadata()
                     && metadata.is_dir()
                 {
-                    md.get_or_init(|| Some(LsMeta::Std(metadata)));
+                    md.get_or_init(|| Some(LsMeta::from(metadata)));
                     true
                 } else {
                     false
@@ -902,7 +900,7 @@ impl<'a> PathData<'a> {
         let de: RefCell<Option<DirEntry>> = if let Some(de) = dir_entry {
             if must_dereference && let Ok(md_pb) = p_buf.metadata() {
                 ft.get_or_init(|| Some(CachedFileType::from_std(md_pb.file_type())));
-                md.get_or_init(|| Some(LsMeta::Std(md_pb)));
+                md.get_or_init(|| Some(LsMeta::from(md_pb)));
             }
 
             if let Ok(ft_de) = de.file_type() {
@@ -939,7 +937,7 @@ impl<'a> PathData<'a> {
         let security_context = OnceCell::new();
         if !must_dereference {
             let (_, attrs) = entry.into_parts();
-            let _ = md.set(Some(LsMeta::Vf(attrs)));
+            let _ = md.set(Some(LsMeta::from(attrs)));
             let _ = ft.set(Some(CachedFileType {
                 display: LsFileType::from_vf_type(ftype),
                 native: None,
@@ -991,7 +989,7 @@ impl<'a> PathData<'a> {
 
     fn metadata(&self) -> Option<&LsMeta> {
         self.md
-            .get_or_init(|| self.read_native_metadata().map(LsMeta::Std))
+            .get_or_init(|| self.read_native_metadata().map(LsMeta::from))
             .as_ref()
     }
 

@@ -257,7 +257,10 @@ impl<'a> StyleManager<'a> {
         wrap: bool,
     ) -> OsString {
         #[cfg(all(feature = "vnfs", target_os = "linux"))]
-        if matches!(path.metadata(), Some(crate::meta::LsMeta::Vf(_))) {
+        if path
+            .metadata()
+            .is_some_and(|m| m.as_std_metadata().is_none())
+        {
             // std::fs::Metadata is opaque. Classify the already-fetched fields
             // with the same indicator precedence instead of re-statting entries.
             let indicator = match path.file_type() {

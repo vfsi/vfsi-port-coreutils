@@ -1032,10 +1032,12 @@ fn display_item_long(
             target_os = "netbsd"
         ))]
         let is_acl_set = has_acl(item.path(), item.must_dereference);
-        let permissions = match md {
-            LsMeta::Std(metadata) => display_permissions(metadata, true),
+        let permissions = match md.as_std_metadata() {
+            Some(metadata) => display_permissions(metadata, true),
             #[cfg(all(feature = "vnfs", target_os = "linux"))]
-            LsMeta::Vf(_) => display_permissions_unix(md.mode(), true),
+            None => display_permissions_unix(md.mode(), true),
+            #[cfg(not(all(feature = "vnfs", target_os = "linux")))]
+            None => unreachable!("native build only has std metadata"),
         };
         state.display_buf.extend(permissions.as_bytes());
         if padding.permissions > PERMISSIONS_WIDTH {
@@ -1535,7 +1537,7 @@ mod vfsi_size_tests {
             (Attributes::MODE, "?"),
             (Attributes::MODE | Attributes::SIZE, "0"),
         ] {
-            let metadata = LsMeta::Vf(fs.attrs_with("/empty", fields).unwrap());
+            let metadata = LsMeta::from(fs.attrs_with("/empty", fields).unwrap());
             match display_len_or_rdev(&metadata, &config) {
                 SizeOrDeviceId::Size(size) => assert_eq!(size, expected),
                 SizeOrDeviceId::Device(..) => panic!("regular file displayed as device"),
