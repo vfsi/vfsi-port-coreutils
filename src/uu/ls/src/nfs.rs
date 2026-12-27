@@ -136,30 +136,22 @@ pub fn try_open_vf(path: &Path, config: &Config) -> io::Result<Option<LsReadDir>
     })
 }
 
-/// List several directories in one vectorized batch and map the entries back
-/// to kernel paths. Only complete roots are used; failed roots fall back.
+/// List the backend paths for one mount. Only complete roots are used.
 fn ctx_open_many(
-    ctx: &mut VfContext,
-    kernel_dirs: &[&Path],
+    ctx: &VfContext,
+    dirs: &[PathBuf],
     masks: Attributes,
-) -> Vec<Option<LsReadDir>> {
-    let mapped = ctx
+) -> io::Result<Vec<Option<LsReadDir>>> {
+    Ok(ctx
         .backend
-        .paths()
-        .map_each(kernel_dirs, ResolvePath::Follow);
-    let Ok(listings) = mapped.dispatch(|paths| ctx.backend.read_dirs(paths, masks)) else {
-        return std::iter::repeat_with(|| None)
-            .take(kernel_dirs.len())
-            .collect();
-    };
-    listings
+        .read_dirs(dirs, masks)?
         .into_iter()
         .map(|listing| {
             listing
                 .ok()
                 .map(|listing| LsReadDir::from_vf(listing.entries))
         })
-        .collect()
+        .collect())
 }
 
 /// Group operands by mount and batch each eligible group independently.
@@ -173,30 +165,13 @@ pub fn try_open_many_vf(
     if !uucore::vnfs::is_enabled() || dirs.len() < 2 || !can_read_vf_metadata(config) {
         return Ok(None);
     }
-    let groups = NfsMount::group_paths(dirs, ResolvePath::Follow).groups;
-    if groups.is_empty() {
-        return Ok(None);
-    }
     CTX.with(|c| {
         let mut ctx = c.borrow_mut();
         let fields = attr_mask(config);
-        let mut out = Vec::new();
-        for group in groups {
-            let Ok(mount) = group.mount_root() else {
-                continue;
-            };
-            let Ok(ctx) = context_for(&mut ctx, &mount) else {
-                continue;
-            };
-            if group.indices().len() == dirs.len() {
-                return Ok(Some(ctx_open_many(ctx, dirs, fields)));
-            }
-            let grouped: Vec<_> = group.indices().iter().map(|&i| dirs[i]).collect();
-            out.resize_with(dirs.len(), || None);
-            group.scatter(ctx_open_many(ctx, &grouped, fields), &mut out)?;
-        }
-        out.resize_with(dirs.len(), || None);
-        Ok(Some(out))
+        let results = NfsMount::dispatch_read(dirs, ResolvePath::Follow, |mount, paths| {
+            ctx_open_many(context_for(&mut ctx, mount)?, paths, fields)
+        })?;
+        Ok(results.iter().any(Option::is_some).then_some(results))
     })
 }
 
@@ -435,18 +410,17 @@ mod tests {
     }
 
     #[test]
-    fn open_many_mapping_failure_preserves_other_operands_and_duplicates() {
+    fn open_many_missing_directory_preserves_other_operands_and_duplicates() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("good")).unwrap();
         std::fs::write(root.path().join("good/file"), b"data").unwrap();
-        let mut ctx = local_ctx(root.path());
-        let dirs = [
-            root.path().join("good"),
-            root.path().join("vanished"),
-            root.path().join("good"),
+        let ctx = local_ctx(root.path());
+        let paths = [
+            PathBuf::from("/good"),
+            PathBuf::from("/vanished"),
+            PathBuf::from("/good"),
         ];
-        let paths: Vec<_> = dirs.iter().map(PathBuf::as_path).collect();
-        let mut result = ctx_open_many(&mut ctx, &paths, Attributes::MODE);
+        let mut result = ctx_open_many(&ctx, &paths, Attributes::MODE).unwrap();
         assert_eq!(result.len(), 3);
         assert_eq!(names(result[0].as_mut()), ["file"]);
         assert!(result[1].is_none());
@@ -460,11 +434,10 @@ mod tests {
             std::fs::create_dir_all(root.path().join(d)).unwrap();
             std::fs::write(root.path().join(d).join("f.txt"), b"x").unwrap();
         }
-        let mut ctx = local_ctx(root.path());
-        let dirs = [root.path().join("d1"), root.path().join("d2")];
-        let paths: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+        let ctx = local_ctx(root.path());
+        let paths = [PathBuf::from("/d1"), PathBuf::from("/d2")];
         let masks = Attributes::MODE | Attributes::SIZE;
-        let mut out = ctx_open_many(&mut ctx, &paths, masks);
+        let mut out = ctx_open_many(&ctx, &paths, masks).unwrap();
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(Option::is_some));
         assert_eq!(names(out[0].as_mut()), vec!["f.txt"]);
@@ -476,13 +449,14 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("d")).unwrap();
         std::fs::write(root.path().join("d/item"), b"hello").unwrap();
-        let mut ctx = local_ctx(root.path());
-        let path = root.path().join("d");
+        let ctx = local_ctx(root.path());
+        let path = PathBuf::from("/d");
         let mut results = ctx_open_many(
-            &mut ctx,
-            &[path.as_path(), path.as_path()],
+            &ctx,
+            &[path.clone(), path],
             Attributes::MODE | Attributes::SIZE | Attributes::NLINK,
-        );
+        )
+        .unwrap();
         assert_eq!(results.len(), 2);
         for result in &mut results {
             let entry = result.as_mut().unwrap().next().unwrap().unwrap();
@@ -507,15 +481,14 @@ mod tests {
         std::fs::write(root.path().join("d1"), b"not a directory").unwrap();
         std::fs::create_dir_all(root.path().join("d2")).unwrap();
         std::fs::write(root.path().join("d2/b.txt"), b"b").unwrap();
-        let mut ctx = local_ctx(root.path());
-        let dirs = [
-            root.path().join("d0"),
-            root.path().join("d1"),
-            root.path().join("d2"),
+        let ctx = local_ctx(root.path());
+        let paths = [
+            PathBuf::from("/d0"),
+            PathBuf::from("/d1"),
+            PathBuf::from("/d2"),
         ];
-        let paths: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
         let masks = Attributes::MODE | Attributes::SIZE;
-        let mut out = ctx_open_many(&mut ctx, &paths, masks);
+        let mut out = ctx_open_many(&ctx, &paths, masks).unwrap();
         assert_eq!(names(out[0].as_mut()), ["a.txt"]);
         assert!(out[1].is_none());
         assert_eq!(names(out[2].as_mut()), ["b.txt"]);
