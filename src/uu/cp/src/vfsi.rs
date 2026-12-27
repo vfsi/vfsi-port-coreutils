@@ -145,7 +145,10 @@ fn prepare_server_copy_batch(
     if !all_sources_independent() {
         return Ok(false);
     }
-    let groups = Mount::group_paths(sources, ResolvePath::Follow);
+    // Independent regular files are admitted without following final
+    // symlinks. Resolve each parent once, then append the exact leaf.
+    let parents = sources.iter().map(|p| stream_parent(p)).collect::<Vec<_>>();
+    let groups = Mount::group_paths(&parents, ResolvePath::Follow);
     if !groups.errors.is_empty()
         || groups.groups.len() != 1
         || !groups.groups[0]
@@ -163,7 +166,7 @@ fn prepare_server_copy_batch(
         return Ok(false);
     };
     for (source, mapped) in sources.iter().zip(groups.groups[0].paths()) {
-        if !source.symlink_metadata().is_ok_and(|m| m.is_file()) || !readable_regular_file(source) {
+        if !readable_regular_file(source) {
             return Ok(false);
         }
         let Some(name) = source.file_name() else {
@@ -177,7 +180,7 @@ fn prepare_server_copy_batch(
         {
             return Ok(false);
         }
-        pairs.push((mapped.clone(), mapped_target.join(name)));
+        pairs.push((mapped.join(name), mapped_target.join(name)));
         plans.push((source.clone(), dest));
     }
 
@@ -338,7 +341,7 @@ fn readable_regular_file(path: &Path) -> bool {
     OpenOptions::new()
         .read(true)
         // A regular path can be replaced with a FIFO after the initial stat.
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)
         .and_then(|file| file.metadata())
         .is_ok_and(|metadata| metadata.is_file())
@@ -1033,5 +1036,16 @@ mod tests {
         let mut bytes = Vec::new();
         backend.copy_to_writer(&mapped, &mut bytes).unwrap();
         assert_eq!(bytes, b"hello world");
+    }
+
+    #[test]
+    fn staged_sources_never_follow_a_replaced_leaf() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("source");
+        std::fs::write(&path, b"x").unwrap();
+        assert!(readable_regular_file(&path));
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        assert!(!readable_regular_file(&alias));
     }
 }
