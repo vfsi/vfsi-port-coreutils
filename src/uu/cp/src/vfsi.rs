@@ -277,7 +277,8 @@ pub fn prepare_batch(
         .collect();
     let parents: Vec<_> = unique.iter().map(|p| stream_parent(p)).collect();
     let groups = Mount::group_paths(&parents, ResolvePath::Follow);
-    let mut remaining = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let budget = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let mut remaining = budget;
     let mut cached = HashMap::new();
     for group in groups.groups {
         if remaining == 0 {
@@ -312,11 +313,16 @@ pub fn prepare_batch(
                 *slot = Some(make_context(mount)?);
             }
             let ctx = slot.as_ref().expect("initialized above");
-            prefetch_regular_files(&ctx.backend, &selected, remaining, max_file_bytes)
+            prefetch_into(
+                &ctx.backend,
+                &selected,
+                remaining,
+                max_file_bytes,
+                &mut cached,
+            )
         });
-        if let Ok(files) = result {
-            remaining -= files.values().map(Vec::len).sum::<usize>();
-            cached.extend(files);
+        if let Ok(used) = result {
+            remaining -= used;
         }
     }
     if !cached.is_empty() {
@@ -324,7 +330,7 @@ pub fn prepare_batch(
             eprintln!(
                 "[profile] cp_prefetch_files={} cp_prefetch_bytes={}",
                 cached.len(),
-                cached.values().map(Vec::len).sum::<usize>()
+                budget - remaining
             );
         }
         CTX.with(|slot| {
@@ -337,12 +343,13 @@ pub fn prepare_batch(
     Ok(())
 }
 
-fn prefetch_regular_files(
+fn prefetch_into(
     backend: &Backend,
     sources: &[impl AsRef<Path>],
     budget: usize,
     max_file_bytes: usize,
-) -> io::Result<HashMap<PathBuf, Vec<u8>>> {
+    cached: &mut HashMap<PathBuf, Vec<u8>>,
+) -> io::Result<usize> {
     let paths = backend.paths().map_each(sources, ResolvePath::NoFollow);
     let options = vnfs::files::PrefetchOptions::new()
         .with_max_total_bytes(budget)
@@ -351,14 +358,14 @@ fn prefetch_regular_files(
     let outcomes =
         paths.dispatch(|mapped| vnfs::with_mount!(backend, |fs| fs.vprefetch(mapped, options)))?;
     // Leave skipped and failed operands to ordinary cp in command-line order.
-    Ok(sources
-        .iter()
-        .zip(outcomes)
-        .filter_map(|(source, outcome)| {
-            let bytes = outcome.ok()?.data?;
-            Some((source.as_ref().to_owned(), bytes))
-        })
-        .collect())
+    let mut used = 0;
+    for (source, outcome) in sources.iter().zip(outcomes) {
+        if let Some(bytes) = outcome.ok().and_then(|file| file.data) {
+            used += bytes.len();
+            cached.insert(source.as_ref().to_owned(), bytes);
+        }
+    }
+    Ok(used)
 }
 
 fn readable_regular_file(path: &Path) -> bool {
@@ -949,50 +956,32 @@ mod tests {
         let sources: Vec<_> = ["one", "link", "two", "large"]
             .map(|name| root.path().join(name))
             .into();
-        let cached =
-            prefetch_regular_files(&backend, &sources, 7, MAX_PREFETCH_FILE_BYTES).unwrap();
+        let prefetch = |paths: &[PathBuf], budget, max_file| {
+            let mut cached = HashMap::new();
+            let used = prefetch_into(&backend, paths, budget, max_file, &mut cached).unwrap();
+            assert_eq!(used, cached.values().map(Vec::len).sum::<usize>());
+            assert!(used <= budget);
+            cached
+        };
+        let cached = prefetch(&sources, 7, MAX_PREFETCH_FILE_BYTES);
         assert_eq!(cached.len(), 2);
         assert_eq!(cached[&sources[0]], b"abc");
         assert_eq!(cached[&sources[2]], b"defg");
         assert!(!cached.contains_key(&sources[1]));
-        let missing = root.path().join("missing");
-        assert_eq!(
-            prefetch_regular_files(
-                &backend,
-                &[&sources[0], &missing, &sources[2]],
-                7,
-                MAX_PREFETCH_FILE_BYTES,
-            )
-            .unwrap(),
-            cached
-        );
+        let mut missing = sources.clone();
+        missing[1] = root.path().join("missing");
+        assert_eq!(prefetch(&missing, 7, MAX_PREFETCH_FILE_BYTES), cached);
         // An oversized input leaves budget available for its small siblings.
         let mixed = [&sources[3], &sources[0], &sources[2]].map(PathBuf::clone);
         assert_eq!(
-            prefetch_regular_files(
-                &backend,
-                &mixed,
-                MAX_PREFETCH_FILE_BYTES * 2,
-                MAX_PREFETCH_FILE_BYTES,
-            )
-            .unwrap(),
+            prefetch(&mixed, MAX_PREFETCH_FILE_BYTES * 2, MAX_PREFETCH_FILE_BYTES),
             cached
         );
-        // A configured aggregate-only budget retains the old selection policy.
-        let configured =
-            prefetch_regular_files(&backend, &mixed, MAX_PREFETCH_FILE_BYTES * 2, usize::MAX)
-                .unwrap();
+        let configured = prefetch(&mixed, MAX_PREFETCH_FILE_BYTES * 2, usize::MAX);
         assert_eq!(configured[&sources[3]].len(), MAX_PREFETCH_FILE_BYTES + 1);
-        assert!(
-            prefetch_regular_files(&backend, &sources, 3, MAX_PREFETCH_FILE_BYTES)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            prefetch_regular_files(&backend, &sources, 0, MAX_PREFETCH_FILE_BYTES)
-                .unwrap()
-                .is_empty()
-        );
+        for budget in [0, 3] {
+            assert!(prefetch(&sources, budget, MAX_PREFETCH_FILE_BYTES).is_empty());
+        }
     }
 
     #[test]
