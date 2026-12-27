@@ -2160,6 +2160,40 @@ mod vfsi_output_tests {
     use vnfs::directory::Attributes;
 
     #[test]
+    #[ignore = "requires VNFS_IMPL=nfs and VNFS_LS_TEST_DIR on a writable NFS mount"]
+    fn recursive_headers_keep_operand_metadata_only_on_the_root() {
+        #[derive(Default)]
+        struct Headers(Vec<EntryInfo>);
+        impl LsOutput for Headers {
+            fn write_dir_header(
+                &mut self,
+                directory: &PathData,
+                config: &Config,
+                first: bool,
+            ) -> UResult<()> {
+                assert_eq!(first, self.0.is_empty());
+                self.0.push(directory.to_entry_info(config));
+                Ok(())
+            }
+        }
+
+        let tree = tempfile::tempdir_in(std::env::var_os("VNFS_LS_TEST_DIR").unwrap()).unwrap();
+        let child = tree.path().join("child");
+        fs::create_dir(&child).unwrap();
+        let config = Config::from(&uu_app().get_matches_from(["ls", "-RH"]), None).unwrap();
+        let root = PathData::new(tree.path().into(), None, None, &config, true, false);
+        let mut headers = Headers::default();
+        assert!(list_recursive_vf(&root, &config, &mut headers, 0, true).unwrap());
+        let [first, second] = headers.0.as_slice() else {
+            panic!("expected root and child headers");
+        };
+        assert_eq!(first.display_name, tree.path().as_os_str());
+        assert!(first.command_line && first.must_dereference);
+        assert_eq!(second.path, child);
+        assert!(!second.command_line && !second.must_dereference);
+    }
+
+    #[test]
     fn dot_listing_keeps_bare_entry_paths() {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("file"), b"fixture").unwrap();
