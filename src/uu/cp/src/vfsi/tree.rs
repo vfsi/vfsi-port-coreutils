@@ -163,7 +163,19 @@ pub(crate) fn try_tree(
     if !fs.capabilities().ok()?.contains(Capabilities::SERVER_COPY) {
         return None;
     }
-    copy_trees(fs, &roots, &to, parent && !policy.exact, policy)
+    let result = copy_trees(fs, &roots, &to, parent && !policy.exact, policy)?;
+    // The kernel can cache our initial negative lookup even after the
+    // direct client creates the tree. Refresh the containing directory
+    // after any attempted build, including partial failures. Older kernels
+    // may lack statx, so preserve the original build result either way.
+    use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+    let _ = statx(
+        CWD,
+        anchor,
+        AtFlags::STATX_FORCE_SYNC,
+        StatxFlags::BASIC_STATS,
+    );
+    Some(result)
 }
 
 fn plain_directory(source: &Path) -> bool {

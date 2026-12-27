@@ -10111,3 +10111,25 @@ fn test_round_robin_opt_in_retains_destination_symlink_policy() {
             .is_symlink()
     );
 }
+
+#[cfg(all(target_os = "linux", feature = "feat_vnfs"))]
+#[test]
+#[ignore = "requires VNFS_CP_TEST_DIR on a writable NFSv4.2 mount with server COPY"]
+fn test_vfsi_new_tree_is_immediately_visible() {
+    let root = tempfile::tempdir_in(std::env::var_os("VNFS_CP_TEST_DIR").unwrap()).unwrap();
+    let src = root.path().join("src");
+    let dst = root.path().join("dst");
+    std_fs::create_dir(&src).unwrap();
+    std_fs::write(src.join("data"), b"content").unwrap();
+    assert!(!dst.try_exists().unwrap());
+    new_ucmd!()
+        .env("VNFS_IMPL", "nfs")
+        .env("VNFS_CP_TREE", "1")
+        .env("VNFS_PROFILE", "1")
+        .arg("-R")
+        .arg(&src)
+        .arg(&dst)
+        .succeeds()
+        .stderr_contains("cp_vfsi_method=tree");
+    assert_eq!(std_fs::read(dst.join("data")).unwrap(), b"content");
+}
