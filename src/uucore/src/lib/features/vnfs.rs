@@ -10,8 +10,7 @@ use std::path::{Path, PathBuf};
 
 use vnfs::directory::{Attributes, DirEntry, DirectoryListing, ListDirOptions};
 use vnfs::files::{
-    Capabilities, PrefetchOptions, PrefetchedFile, ScalarExt, StagedCopy, StreamOptions, Vfsi,
-    VfsiExt,
+    Capabilities, PrefetchOptions, PrefetchedFile, ScalarExt, StagedCopy, Vfsi, VfsiExt,
 };
 use vnfs::helpers::{PathMapper, ResolvePath};
 use vnfs::nfs::mount::NfsMountSession;
@@ -142,27 +141,21 @@ impl Session {
         with_backend!(self, fs, fs.vprefetch(paths, options))
     }
 
-    pub fn copy_to_writer(&self, path: &Path, writer: &mut impl io::Write) -> io::Result<u64> {
-        with_backend!(
-            self,
-            fs,
-            vnfs::helpers::copy_to_writer(fs, path, writer, StreamOptions::default())
-        )
-    }
-    /// Copy into caller-admitted writers; destination policy stays with the utility.
-    pub fn copy_to_writers<W: io::Write>(
+    pub fn copy_with_writers<W: io::Write>(
         &self,
-        paths: &[PathBuf],
-        writers: &mut [W],
+        paths: &[impl AsRef<Path>],
         options: vnfs::helpers::WriterCopyOptions,
+        open: impl Fn(usize) -> io::Result<W>,
+        finish: impl FnMut(usize, W) -> io::Result<()>,
     ) -> io::Result<Vec<u64>> {
         with_backend!(
             self,
             fs,
-            vnfs::helpers::copy_to_writers(fs, paths, writers, options)
+            vnfs::helpers::copy_with_writers(fs, paths, options, open, finish)
         )
         .map_err(vnfs::error::IndexedError::into_cause)
     }
+
     /// None means server COPY was not submitted and another method may be used.
     /// An outer rejection means no COPY input was dispatched. Inner failures
     /// retain each input's certainty; Failed/Unknown do not authorize replay.

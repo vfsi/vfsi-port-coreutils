@@ -2,7 +2,9 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, OpenOptions};
+#[cfg(test)]
+use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -347,58 +349,25 @@ fn readable_regular_file(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file())
 }
 
-struct DeferredOutput<'a> {
-    path: &'a Path,
-    file: Option<File>,
-    create_new: bool,
-    attempted: bool,
-}
-
-impl<'a> DeferredOutput<'a> {
-    fn new(path: &'a Path, create_new: bool) -> Self {
-        Self {
-            path,
-            file: None,
-            create_new,
-            attempted: false,
-        }
-    }
-
-    fn open(&mut self) -> io::Result<&mut File> {
-        self.attempted = true;
-        if self.file.is_none() {
-            let mut options = OpenOptions::new();
-            options.write(true).mode(0o600);
-            if self.create_new {
-                options.create_new(true);
-            } else {
-                options.create(true).truncate(true);
-            }
-            self.file = Some(options.open(self.path)?);
-        }
-        Ok(self.file.as_mut().expect("copy destination is open"))
-    }
-}
-
-impl Write for DeferredOutput<'_> {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.open()?.write(data)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.as_mut().map_or(Ok(()), Write::flush)
-    }
-}
-
 fn copy_to_destination(backend: &Backend, source: &Path, dest: &Path) -> io::Result<bool> {
-    let mut output = DeferredOutput::new(dest, false);
-    match backend.copy_to_writer(source, &mut output) {
-        Ok(_) => {
-            // A readable empty source still creates or truncates its destination.
-            output.open()?;
-            Ok(true)
-        }
-        Err(_) if !output.attempted => Ok(false),
+    let attempted = std::cell::Cell::new(false);
+    let result = backend.copy_with_writers(
+        &[source],
+        vnfs::helpers::WriterCopyOptions::new(),
+        |_| {
+            attempted.set(true);
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(dest)
+        },
+        |_, _| Ok(()),
+    );
+    match result {
+        Ok(_) => Ok(true),
+        Err(_) if !attempted.get() => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -602,37 +571,31 @@ fn copy_stream_entries(
     entries: &[(PathBuf, std::fs::Permissions)],
     budget: std::num::NonZeroUsize,
 ) -> Option<io::Result<()>> {
-    // Bound open destinations as well as read storage.
-    let capacity = (budget.get() / (1024 * 1024)).clamp(1, 32);
     let options = vnfs::helpers::WriterCopyOptions::new().with_round_robin(budget);
-    let mut attempted = false;
-    let result = (|| {
-        for (paths, entries) in paths.chunks(capacity).zip(entries.chunks(capacity)) {
-            let mut outputs: Vec<_> = entries
-                .iter()
-                .map(|(dest, _)| DeferredOutput::new(dest, true))
-                .collect();
-            let copied = backend.copy_to_writers(paths, &mut outputs, options);
-            attempted |= outputs.iter().any(|output| output.attempted);
-            copied?;
-            for (output, (_, permissions)) in outputs.iter_mut().zip(entries) {
-                // A successful empty source still needs a destination. Use the
-                // owned descriptor for cp's best-effort chmod.
-                attempted = true;
-                output.open()?.set_permissions(permissions.clone()).ok();
-            }
-            if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
-                eprintln!(
-                    "[profile] cp_vfsi_method=round_robin cp_stream_files={} cp_stream_bytes={budget}",
-                    paths.len()
-                );
-            }
-        }
-        Ok(())
-    })();
-    // A source failure before any destination open can use the ordinary
-    // operand loop, including processing earlier readable and later operands.
-    (attempted || result.is_ok()).then_some(result)
+    let attempted = std::cell::Cell::new(false);
+    let result = backend.copy_with_writers(
+        paths,
+        options,
+        |i| {
+            attempted.set(true);
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&entries[i].0)
+        },
+        |i, output| {
+            output.set_permissions(entries[i].1.clone()).ok();
+            Ok(())
+        },
+    );
+    if result.is_ok() && std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
+        eprintln!(
+            "[profile] cp_vfsi_method=round_robin cp_stream_files={} cp_stream_bytes={budget}",
+            paths.len()
+        );
+    }
+    (attempted.get() || result.is_ok()).then_some(result.map(|_| ()))
 }
 
 pub(super) mod tree;
@@ -1034,7 +997,17 @@ mod tests {
             assert_eq!(file.data.as_deref(), expected);
         }
         let mut bytes = Vec::new();
-        backend.copy_to_writer(&mapped, &mut bytes).unwrap();
+        backend
+            .copy_with_writers(
+                &[mapped],
+                Default::default(),
+                |_| Ok(Vec::new()),
+                |_, v| {
+                    bytes = v;
+                    Ok(())
+                },
+            )
+            .unwrap();
         assert_eq!(bytes, b"hello world");
     }
 
