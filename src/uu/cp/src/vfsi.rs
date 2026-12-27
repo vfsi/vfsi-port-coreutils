@@ -11,9 +11,23 @@ use std::path::{Path, PathBuf};
 
 use uucore::vnfs::{NfsMount as Mount, Session as Backend};
 
+use vnfs::files::VfsiExt;
 use vnfs::helpers::{PathMapper, ResolvePath};
 #[cfg(test)]
 use vnfs::posix::Posix;
+
+fn copy_with_writers<W: Write>(
+    backend: &Backend,
+    paths: &[impl AsRef<Path>],
+    options: vnfs::helpers::WriterCopyOptions,
+    open: impl Fn(usize) -> io::Result<W>,
+    finish: impl FnMut(usize, W) -> io::Result<()>,
+) -> io::Result<Vec<u64>> {
+    vnfs::with_mount!(backend, |fs| vnfs::helpers::copy_with_writers(
+        fs, paths, options, open, finish
+    ))
+    .map_err(vnfs::error::IndexedError::into_cause)
+}
 
 const MAX_BATCH_FILES: usize = 4096;
 // Whole-file prefetch retains the complete payload until cp reaches each operand.
@@ -79,7 +93,7 @@ thread_local! {
 }
 
 fn make_context(mount: Mount) -> io::Result<Context> {
-    let backend = Backend::open(&mount)?;
+    let backend = uucore::vnfs::open(&mount)?;
     Ok(Context {
         backend,
         prefetched: HashMap::new(),
@@ -198,7 +212,7 @@ fn prepare_server_copy_batch(
             *slot = Some(context);
         }
         let ctx = slot.as_mut().expect("VFSI context initialized");
-        let Some(outcomes) = ctx.backend.try_server_copy(&pairs) else {
+        let Some(outcomes) = ctx.backend.try_stage_copy(&pairs) else {
             return Ok(false);
         };
         let copied = retain_server_copies(&mut ctx.prepared_copies, plans, outcomes)?;
@@ -327,7 +341,8 @@ fn prefetch_regular_files(
         .with_max_total_bytes(budget)
         .with_max_bytes_per_file(max_file_bytes)
         .with_min_files(2);
-    let outcomes = paths.dispatch(|mapped| backend.prefetch(mapped, options))?;
+    let outcomes =
+        paths.dispatch(|mapped| vnfs::with_mount!(backend, |fs| fs.vprefetch(mapped, options)))?;
     // Leave skipped and failed operands to ordinary cp in command-line order.
     Ok(sources
         .iter()
@@ -351,7 +366,8 @@ fn readable_regular_file(path: &Path) -> bool {
 
 fn copy_to_destination(backend: &Backend, source: &Path, dest: &Path) -> io::Result<bool> {
     let attempted = std::cell::Cell::new(false);
-    let result = backend.copy_with_writers(
+    let result = copy_with_writers(
+        backend,
         &[source],
         vnfs::helpers::WriterCopyOptions::new(),
         |_| {
@@ -478,7 +494,7 @@ pub fn try_round_robin(
     let mount = nfs_mount(stream_parent(&sources[0]))?
         .into_mount_root()
         .ok()?;
-    let backend = Backend::open(&mount).ok()?;
+    let backend = uucore::vnfs::open(&mount).ok()?;
     let paths = stream_source_paths(&backend, sources)?;
     copy_stream_entries(&backend, &paths, &entries, budget)
 }
@@ -573,7 +589,8 @@ fn copy_stream_entries(
 ) -> Option<io::Result<()>> {
     let options = vnfs::helpers::WriterCopyOptions::new().with_round_robin(budget);
     let attempted = std::cell::Cell::new(false);
-    let result = backend.copy_with_writers(
+    let result = copy_with_writers(
+        backend,
         paths,
         options,
         |i| {
@@ -606,7 +623,7 @@ mod tests {
     #[test]
     fn server_copy_failure_drops_all_successes_without_replay() {
         use vnfs::error::OpError;
-        use vnfs::files::VfsiExt;
+
         for error in [
             None,
             Some(OpError::failed(io::ErrorKind::Unsupported.into(), None)),
@@ -748,10 +765,7 @@ mod tests {
         let dest = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("one"), b"first").unwrap();
         std::fs::write(root.path().join("two"), b"second").unwrap();
-        let backend = Backend::Local {
-            fs: Posix::new(root.path()).unwrap(),
-            paths: PathMapper::new(root.path()).unwrap(),
-        };
+        let backend = Backend::local(root.path()).unwrap();
         let paths = vec![PathBuf::from("/one"), PathBuf::from("/two")];
         let entries = vec![
             (
@@ -820,10 +834,7 @@ mod tests {
         if File::open(&source).is_ok() {
             return; // A privileged test runner can read mode-000 files.
         }
-        let backend = Backend::Local {
-            fs: Posix::new(root.path()).unwrap(),
-            paths: PathMapper::new(root.path()).unwrap(),
-        };
+        let backend = Backend::local(root.path()).unwrap();
         assert!(!copy_to_destination(&backend, Path::new("/source"), &dest).unwrap());
         assert_eq!(std::fs::read(&dest).unwrap(), b"keep destination");
 
@@ -850,10 +861,7 @@ mod tests {
         for source in &sources {
             std::fs::write(source, b"source").unwrap();
         }
-        let backend = Backend::Local {
-            fs: Posix::new(root.path()).unwrap(),
-            paths: PathMapper::new(root.path()).unwrap(),
-        };
+        let backend = Backend::local(root.path()).unwrap();
         assert!(stream_source_paths(&backend, &sources).is_some());
         std::fs::set_permissions(&sources[1], std::fs::Permissions::from_mode(0o0)).unwrap();
         if File::open(&sources[1]).is_err() {
@@ -870,10 +878,7 @@ mod tests {
         File::create(root.path().join("source")).unwrap();
         let dest = root.path().join("dest");
         std::fs::write(&dest, b"old destination").unwrap();
-        let backend = Backend::Local {
-            fs: Posix::new(root.path()).unwrap(),
-            paths: PathMapper::new(root.path()).unwrap(),
-        };
+        let backend = Backend::local(root.path()).unwrap();
         assert!(copy_to_destination(&backend, Path::new("/source"), &dest).unwrap());
         assert_eq!(std::fs::metadata(&dest).unwrap().len(), 0);
     }
@@ -883,10 +888,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let dest = tempfile::tempdir().unwrap();
-        let backend = Backend::Local {
-            fs: Posix::new(root.path()).unwrap(),
-            paths: PathMapper::new(root.path()).unwrap(),
-        };
+        let backend = Backend::local(root.path()).unwrap();
         let entries = vec![(
             dest.path().join("missing"),
             std::fs::Permissions::from_mode(0o644),
@@ -920,10 +922,7 @@ mod tests {
             .set_len((MAX_PREFETCH_FILE_BYTES + 1) as u64)
             .unwrap();
         std::os::unix::fs::symlink("one", root.path().join("link")).unwrap();
-        let backend = Backend::Local {
-            fs: Posix::new(root.path()).unwrap(),
-            paths: PathMapper::new(root.path()).unwrap(),
-        };
+        let backend = Backend::local(root.path()).unwrap();
         let sources: Vec<_> = ["one", "link", "two", "large"]
             .map(|name| root.path().join(name))
             .into();
@@ -978,10 +977,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("file");
         std::fs::write(&file, b"hello world").unwrap();
-        let backend = Backend::Local {
-            fs: Posix::new(root.path()).unwrap(),
-            paths: PathMapper::new(root.path()).unwrap(),
-        };
+        let backend = Backend::local(root.path()).unwrap();
         let mapped = PathMapper::new(root.path())
             .unwrap()
             .map(&file, ResolvePath::Follow)
@@ -989,25 +985,25 @@ mod tests {
         assert_eq!(mapped, Path::new("/file"));
         for (budget, expected) in [(0, None), (4, None), (32, Some(b"hello world".as_slice()))] {
             let options = vnfs::files::PrefetchOptions::new().with_max_total_bytes(budget);
-            let results = backend
-                .prefetch(std::slice::from_ref(&mapped), options)
-                .unwrap();
+            let results = vnfs::with_mount!(backend, |fs| fs
+                .vprefetch(std::slice::from_ref(&mapped), options))
+            .unwrap();
             let file = results[0].as_ref().unwrap();
             assert_eq!(file.attrs.len(), Some(11));
             assert_eq!(file.data.as_deref(), expected);
         }
         let mut bytes = Vec::new();
-        backend
-            .copy_with_writers(
-                &[mapped],
-                Default::default(),
-                |_| Ok(Vec::new()),
-                |_, v| {
-                    bytes = v;
-                    Ok(())
-                },
-            )
-            .unwrap();
+        copy_with_writers(
+            &backend,
+            &[mapped],
+            Default::default(),
+            |_| Ok(Vec::new()),
+            |_, v| {
+                bytes = v;
+                Ok(())
+            },
+        )
+        .unwrap();
         assert_eq!(bytes, b"hello world");
     }
 

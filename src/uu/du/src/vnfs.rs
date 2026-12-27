@@ -435,7 +435,7 @@ pub fn try_du(
         .as_ref()
         .is_none_or(|session| !session.matches(&mount))
     {
-        let Ok(session) = Session::open(&mount) else {
+        let Ok(session) = uucore::vnfs::open(&mount) else {
             return Ok(None);
         };
         context.session = Some(session);
@@ -443,18 +443,14 @@ pub fn try_du(
     let session = context.session.as_ref().expect("VFSI session initialized");
     let mut output = Output::new(print_tx);
     let mut counted = HashSet::default();
-    let result = match session {
-        Session::Local { fs, .. } => traverse(fs, path, &vroot, options, &mut output, &mut counted),
-        Session::Nfs { session, .. } => traverse(
-            session.fs(),
-            path,
-            &vroot,
-            options,
-            &mut output,
-            &mut counted,
-        ),
-    };
-
+    let result = vnfs::with_mount!(session, |fs| traverse(
+        fs,
+        path,
+        &vroot,
+        options,
+        &mut output,
+        &mut counted
+    ));
     print_stats();
     if std::env::var("VNFS_PROFILE").as_deref() == Ok("1")
         && let Err(error) = &result

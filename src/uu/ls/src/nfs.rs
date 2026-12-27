@@ -20,7 +20,7 @@ use uucore::vnfs::NfsMount;
 use uucore::vnfs::Session as Backend;
 
 use vnfs::directory::{Attributes, DirEntry};
-use vnfs::files::VfsiExt;
+use vnfs::files::{ScalarExt,VfsiExt};
 use vnfs::helpers::{PathMapper, ResolvePath};
 #[cfg(test)]
 use vnfs::posix::Posix;
@@ -39,8 +39,13 @@ fn can_read_vf_metadata(config: &Config) -> bool {
         || (config.format != Format::Long && config.sort != Sort::Time)
 }
 
+fn listing_options(fields: Attributes) -> vnfs::directory::ListDirOptions {
+    // Named attributes are optional even when requested.
+    vnfs::directory::ListDirOptions::from(fields)
+        .with_required_fields(fields - Attributes::NAMED_ATTR)
+}
 /// Request metadata consumed by the selected rendering and sorting modes.
-/// `Session::read_dirs` validates required fields before exposing any listing.
+/// `vlist_each` validates required fields before exposing any listing.
 fn attr_mask(config: &Config) -> Attributes {
     use crate::display::Format;
     use uucore::fsext::MetadataTimeField;
@@ -100,7 +105,7 @@ fn context_for<'a>(
 ) -> io::Result<&'a mut VfContext> {
     if slot.as_ref().is_none_or(|ctx| !ctx.backend.matches(mount)) {
         let start = std::time::Instant::now();
-        let backend = Backend::open(mount)?;
+        let backend = uucore::vnfs::open(mount)?;
         *slot = Some(VfContext { backend });
         if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
             eprintln!(
@@ -126,7 +131,9 @@ pub fn try_open_vf(path: &Path, config: &Config) -> io::Result<Option<LsReadDir>
         let ctx = context_for(&mut ctx, &mount)?;
 
         let vpath = ctx.backend.paths().map(path, ResolvePath::Follow)?;
-        let entries = match ctx.backend.read_dir(&vpath, attr_mask(config)) {
+        let entries = match vnfs::with_mount!(ctx.backend, |fs| fs
+            .list_with(&vpath, listing_options(attr_mask(config))))
+        {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::FileTooLarge => return Ok(None),
             Err(error) => return Err(error),
@@ -142,16 +149,15 @@ fn ctx_open_many(
     dirs: &[PathBuf],
     masks: Attributes,
 ) -> io::Result<Vec<Option<LsReadDir>>> {
-    Ok(ctx
-        .backend
-        .read_dirs(dirs, masks)?
-        .into_iter()
-        .map(|listing| {
-            listing
-                .ok()
-                .map(|listing| LsReadDir::from_vf(listing.entries))
-        })
-        .collect())
+    Ok(vnfs::with_mount!(ctx.backend, |fs| fs
+        .vlist_each(dirs, listing_options(masks)))?
+    .into_iter()
+    .map(|listing| {
+        listing
+            .ok()
+            .map(|listing| LsReadDir::from_vf(listing.entries))
+    })
+    .collect())
 }
 
 /// Group operands by mount and batch each eligible group independently.
@@ -213,18 +219,13 @@ pub(crate) fn try_visit_walk_vf(
         };
 
         let t0 = std::time::Instant::now();
-        let outcome = match &ctx.backend {
-            Backend::Local { fs, .. } => {
-                visit_ordered(fs, ctx.backend.paths(), path, config, &mut callback)?
-            }
-            Backend::Nfs { session, .. } => visit_ordered(
-                session.fs(),
-                ctx.backend.paths(),
-                path,
-                config,
-                &mut callback,
-            )?,
-        };
+        let outcome = vnfs::with_mount!(ctx.backend, |fs| visit_ordered(
+            fs,
+            ctx.backend.paths(),
+            path,
+            config,
+            &mut callback
+        ))?;
         if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
             eprintln!(
                 "[profile] walk_ms={:.1}",
@@ -305,10 +306,7 @@ mod tests {
 
     fn local_ctx(root: &Path) -> VfContext {
         VfContext {
-            backend: Backend::Local {
-                fs: Posix::new(root).unwrap(),
-                paths: PathMapper::new(root).unwrap(),
-            },
+            backend: Backend::local(root).unwrap(),
         }
     }
 
