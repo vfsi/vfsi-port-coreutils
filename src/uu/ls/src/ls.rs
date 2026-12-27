@@ -1387,6 +1387,15 @@ fn dotdot_path(parent: &Path) -> PathBuf {
     dotdot
 }
 
+// Entries of "." get bare names, even when read through a mounted client.
+fn directory_entry_path(dir: &Path, name: &OsStr) -> PathBuf {
+    if dir.as_os_str() == "." {
+        PathBuf::from(name)
+    } else {
+        dir.join(name)
+    }
+}
+
 fn collect_directory_entries<O: LsOutput>(
     entries: &mut Vec<PathData>,
     path_data: &PathData,
@@ -1416,9 +1425,6 @@ fn collect_directory_entries<O: LsOutput>(
     }
 
     let dir = path_data.path();
-    // Entries of "." get no "./" prefix, so error messages name them as given by `read_dir`.
-    let dir_is_dot = dir.as_os_str() == ".";
-
     for raw_entry in read_dir.by_ref() {
         match raw_entry {
             Err(err) => {
@@ -1428,12 +1434,7 @@ fn collect_directory_entries<O: LsOutput>(
             Ok(LsDirEntry::Std(dir_entry)) => {
                 let file_name = dir_entry.file_name();
                 if should_display_dir_entry(&dir_entry, &file_name, config) {
-                    let mut path =
-                        PathBuf::with_capacity(dir.as_os_str().len() + 1 + file_name.len());
-                    if !dir_is_dot {
-                        path.push(dir);
-                    }
-                    path.push(&file_name);
+                    let path = directory_entry_path(dir, &file_name);
                     entries.push(PathData::new(
                         path.into(),
                         Some(dir_entry),
@@ -1448,7 +1449,7 @@ fn collect_directory_entries<O: LsOutput>(
             Ok(LsDirEntry::Vf(entry)) => {
                 let name = entry.file_name().expect("validated directory entry");
                 if display::should_display(name, config) {
-                    let path = dir.join(name);
+                    let path = directory_entry_path(dir, name);
                     let name = name.to_owned();
                     entries.push(PathData::from_vf(path, name, entry, config));
                 }
@@ -1457,8 +1458,8 @@ fn collect_directory_entries<O: LsOutput>(
     }
 
     sort_entries(entries, config);
-    // Shrinking an empty listing would free the buffer the next directory then regrows.
-    if !entries.is_empty() {
+    // Recursive scans reuse this buffer for directories of varying sizes.
+    if !config.recursive && !entries.is_empty() {
         entries.shrink_to_fit();
     }
 
@@ -1518,41 +1519,22 @@ fn list_recursive_vf<O: LsOutput>(
     let mut i = 0usize;
     let outcome = nfs::try_visit_walk_vf(root.path(), config, |w| {
         let path = w.path;
-        let path_data = PathData::new(path.clone().into(), None, None, config, false, false);
-        output.write_dir_header(&path_data, config, i == 0 && pos == 0 && files_is_empty)?;
-
-        entries.clear();
-        if config.files == Files::All {
-            entries.push(PathData::new(
-                path.clone().into(),
-                None,
-                Some(OsStr::new(".").into()),
-                config,
-                false,
-                true,
-            ));
-            entries.push(PathData::new(
-                dotdot_path(&path).into(),
-                None,
-                Some(OsStr::new("..").into()),
-                config,
-                false,
-                true,
-            ));
-        }
+        let child;
+        let directory = if i == 0 {
+            root
+        } else {
+            child = PathData::new(path.as_path().into(), None, None, config, false, false);
+            &child
+        };
+        output.write_dir_header(directory, config, i == 0 && pos == 0 && files_is_empty)?;
         let entry_count = w.entries.len();
-        for entry in w.entries {
-            let name = entry.file_name().expect("validated directory entry");
-            if display::should_display(name, config) {
-                entries.push(PathData::from_vf(
-                    path.join(name),
-                    name.to_owned(),
-                    entry,
-                    config,
-                ));
-            }
-        }
-        sort_entries(&mut entries, config);
+        collect_directory_entries(
+            &mut entries,
+            directory,
+            config,
+            output,
+            &mut LsReadDir::from_vf(w.entries),
+        )?;
         write_directory_entries(&entries, config, output)?;
         if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") && i < 3 {
             eprintln!(
@@ -2176,6 +2158,20 @@ mod vfsi_output_tests {
     use std::os::unix::fs::PermissionsExt;
     use vnfs::ScalarExt;
     use vnfs::directory::Attributes;
+
+    #[test]
+    fn dot_listing_keeps_bare_entry_paths() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("file"), b"fixture").unwrap();
+        let backend = vnfs::posix::Posix::new(root.path()).unwrap();
+        let mut listing = LsReadDir::from_vf(backend.list_with("/", Attributes::MODE).unwrap());
+        let config = Config::from(&uu_app().get_matches_from(["ls", "-R"]), None).unwrap();
+        let dir = PathData::new(Path::new(".").into(), None, None, &config, true, false);
+        let mut entries = Vec::new();
+        let mut output = StreamingOutput::new();
+        collect_directory_entries(&mut entries, &dir, &config, &mut output, &mut listing).unwrap();
+        assert_eq!(entries[0].path().as_os_str(), OsStr::new("file"));
+    }
 
     #[test]
     fn streaming_output_preserves_standard_full_metadata() {
