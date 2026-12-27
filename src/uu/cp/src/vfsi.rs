@@ -392,14 +392,27 @@ fn prefetch_regular_files(
     if selected.len() < 2 {
         return Ok(HashMap::new());
     }
-    let data = backend.read_files(&operands, budget)?;
+    let data = backend.read_files_each(&operands, budget)?;
+    collect_prefetched(selected, data)
+}
+
+fn collect_prefetched(
+    selected: Vec<&Path>,
+    data: Vec<vnfs::OpResult<Vec<u8>>>,
+) -> io::Result<HashMap<PathBuf, Vec<u8>>> {
     if data.len() != selected.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "cp: invalid read count",
         ));
     }
-    Ok(selected.into_iter().map(Path::to_owned).zip(data).collect())
+    // A file can disappear after the metadata batch. Keep completed reads
+    // and let the ordinary copy loop diagnose failed operands in order.
+    Ok(selected
+        .into_iter()
+        .zip(data)
+        .filter_map(|(source, result)| result.ok().map(|bytes| (source.to_owned(), bytes)))
+        .collect())
 }
 
 fn readable_regular_file(path: &Path) -> bool {
@@ -1141,6 +1154,18 @@ mod tests {
         assert_eq!(cached[&sources[0]], b"abc");
         assert_eq!(cached[&sources[2]], b"defg");
         assert!(!cached.contains_key(&sources[1]));
+        let outcomes = backend
+            .read_files_each(&["/one".into(), "/missing".into(), "/two".into()], 7)
+            .unwrap();
+        assert_eq!(outcomes[0].as_deref().unwrap(), b"abc");
+        assert!(outcomes[1].is_err());
+        assert_eq!(outcomes[2].as_deref().unwrap(), b"defg");
+        let selected = vec![
+            sources[0].as_path(),
+            Path::new("missing"),
+            sources[2].as_path(),
+        ];
+        assert_eq!(collect_prefetched(selected, outcomes).unwrap(), cached);
         let missing = root.path().join("missing");
         assert_eq!(
             prefetch_regular_files(
@@ -1197,18 +1222,21 @@ mod tests {
         assert_eq!(mapped, Path::new("/file"));
         assert_eq!(
             backend
-                .read_files(std::slice::from_ref(&mapped), 32)
+                .read_files_each(std::slice::from_ref(&mapped), 32)
+                .unwrap()[0]
+                .as_deref()
                 .unwrap(),
-            vec![b"hello world".to_vec()]
+            b"hello world"
         );
         // A disabled/empty budget must not become an inherited allocation limit.
         let error = backend
-            .read_files(std::slice::from_ref(&mapped), 0)
+            .read_files_each(std::slice::from_ref(&mapped), 0)
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(
             backend
-                .read_files(std::slice::from_ref(&mapped), 4)
+                .read_files_each(std::slice::from_ref(&mapped), 4)
+                .unwrap()[0]
                 .is_err()
         );
 

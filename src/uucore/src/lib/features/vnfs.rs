@@ -142,12 +142,11 @@ impl Session {
         with_backend!(self, fs, fs.vlist_each(dirs, options))
     }
 
-    pub fn read_files(&self, paths: &[PathBuf], limit: usize) -> io::Result<Vec<Vec<u8>>> {
+    pub fn read_files_each(&self, paths: &[PathBuf], limit: usize) -> vnfs::EachResult<Vec<u8>> {
         let limit = std::num::NonZeroUsize::new(limit)
             .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
         let options = ReadOptions::new().with_max_total_bytes(limit);
-        with_backend!(self, fs, fs.vread_with(paths, options))
-            .map_err(vnfs::error::IndexedError::into_cause)
+        with_backend!(self, fs, fs.vread_each_with(paths, options))
     }
     pub fn copy_to_writer(&self, path: &Path, writer: &mut impl io::Write) -> io::Result<u64> {
         with_backend!(
