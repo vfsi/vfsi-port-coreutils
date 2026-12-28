@@ -6,6 +6,7 @@
 //! Recursive copies of independent, stable trees on one NFSv4.2 mount.
 use super::{PathMapper, ResolvePath, plain_options};
 use crate::{ClobberMode, Options, OverwriteMode, Preserve};
+use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -168,7 +169,6 @@ pub(crate) fn try_tree(
     // direct client creates the tree. Refresh the containing directory
     // after any attempted build, including partial failures. Older kernels
     // may lack statx, so preserve the original build result either way.
-    use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
     let _ = statx(
         CWD,
         anchor,
@@ -261,10 +261,7 @@ fn plan_destinations(
         match result {
             Err(e)
                 if e.state() == vnfs::error::FailureState::Failed
-                    && e.cause().kind() == io::ErrorKind::NotFound =>
-            {
-                ()
-            }
+                    && e.cause().kind() == io::ErrorKind::NotFound => {}
             Ok(a) if (parent || policy.exact) && a.is_dir() => {
                 let done = fs
                     .walk(
@@ -479,7 +476,7 @@ mod tests {
             fs::write(path(root).join("sub/data"), root).unwrap();
         }
         fs::write(path("src/sub/new"), b"new").unwrap();
-        let stamp = UNIX_EPOCH + Duration::new(1_600_000_000, 123456789);
+        let stamp = UNIX_EPOCH + Duration::new(1_600_000_000, 123_456_789);
         for name in ["src", "src/sub", "src/sub/data", "src/sub/new"] {
             let mode = if path(name).is_dir() { 0o775 } else { 0o664 };
             fs::set_permissions(path(name), fs::Permissions::from_mode(mode)).unwrap();
@@ -714,7 +711,7 @@ mod tests {
         fs::create_dir(&src).unwrap();
         let file = src.join("private");
         fs::write(&file, b"secret").unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
         if fs::File::open(&file).is_ok() {
             return; // Privileged test runner.
         }

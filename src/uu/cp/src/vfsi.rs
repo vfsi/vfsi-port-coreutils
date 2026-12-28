@@ -333,7 +333,7 @@ pub fn prepare_batch(
             slot.borrow_mut()
                 .as_mut()
                 .expect("prefetch session")
-                .prefetched = cached
+                .prefetched = cached;
         });
     }
     Ok(())
@@ -993,7 +993,7 @@ mod tests {
         copy_with_writers(
             &backend,
             &[mapped],
-            Default::default(),
+            vnfs::helpers::WriterCopyOptions::new(),
             |_| Ok(Vec::new()),
             |_, v| {
                 bytes = v;
