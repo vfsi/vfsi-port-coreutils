@@ -361,17 +361,11 @@ pub fn try_du(
     if !std::fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_symlink()) {
         return Ok(None);
     }
-    let Some(mount) = uucore::vnfs::nfs_mount_root(path) else {
+    let Ok((mount, vroot)) =
+        uucore::vnfs::NfsMount::discover_at_root(path, vnfs::helpers::ResolvePath::Follow)
+    else {
         return Ok(None);
     };
-    let Ok(resolved) = path.canonicalize() else {
-        return Ok(None);
-    };
-    let Ok(relative) = resolved.strip_prefix(mount.mount_point()) else {
-        return Ok(None);
-    };
-    // Path inside the export namespace the backend resolves against.
-    let vroot = Path::new("/").join(relative);
 
     // Retain only the last session, even for an arbitrarily long operand list.
     if context

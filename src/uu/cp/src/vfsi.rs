@@ -167,7 +167,8 @@ fn prepare_server_copy_batch(
     if !server_copy_enabled() || !target.is_dir() {
         return Ok(false);
     }
-    let Some(target_mount) = nfs_mount(target).and_then(|m| m.into_mount_root().ok()) else {
+    let Ok((target_mount, mapped_target)) = Mount::discover_at_root(target, ResolvePath::Follow)
+    else {
         return Ok(false);
     };
     if !all_sources_independent() {
@@ -177,9 +178,11 @@ fn prepare_server_copy_batch(
     // symlinks. Resolve each parent once, then append the exact leaf.
     let parents = sources.iter().map(|p| stream_parent(p)).collect::<Vec<_>>();
     let groups = Mount::group_paths(&parents, ResolvePath::Follow);
+    let [group] = groups.groups.as_slice() else {
+        return Ok(false);
+    };
     if !groups.errors.is_empty()
-        || groups.groups.len() != 1
-        || !groups.groups[0]
+        || !group
             .mount_root()
             .is_ok_and(|m| m.same_mount(&target_mount))
     {
@@ -188,12 +191,7 @@ fn prepare_server_copy_batch(
     let mut seen_names = HashSet::with_capacity(sources.len());
     let mut plans = Vec::with_capacity(sources.len());
     let mut pairs = Vec::with_capacity(sources.len());
-    let Ok(mapped_target) = PathMapper::new(target_mount.mount_point())
-        .and_then(|paths| paths.map(target, ResolvePath::Follow))
-    else {
-        return Ok(false);
-    };
-    for (source, mapped) in sources.iter().zip(groups.groups[0].paths()) {
+    for (source, mapped) in sources.iter().zip(group.paths()) {
         if !readable_regular_file(source) {
             return Ok(false);
         }
@@ -447,18 +445,13 @@ pub fn try_copy(source: &Path, dest: &Path, source_size: u64) -> io::Result<Opti
         }
         return Ok(None);
     }
-    let Some(source_mount) = nfs_mount(source) else {
-        return Ok(None);
-    };
-    let Ok(source_mount) = source_mount.into_mount_root() else {
+    let Ok((source_mount, source_path)) = Mount::discover_at_root(source, ResolvePath::Follow)
+    else {
         return Ok(None);
     };
     CTX.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Ok(ctx) = context_for(&mut slot, &source_mount) else {
-            return Ok(None);
-        };
-        let Ok(source_path) = ctx.backend.paths().map(source, ResolvePath::Follow) else {
             return Ok(None);
         };
         if copy_to_destination(&ctx.backend, &source_path, dest)? {

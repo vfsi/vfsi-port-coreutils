@@ -218,19 +218,23 @@ fn plan_destinations(
     if sources.is_empty() || (!parent && sources.len() != 1) || sources.len() > MAX_ENTRIES {
         return None;
     }
-    let mut names = HashSet::new();
     let mut destinations = Vec::with_capacity(sources.len());
-    for source in sources {
-        let dest = if parent {
-            target.join(source.file_name()?)
-        } else {
-            target.to_owned()
-        };
-        if !names.insert(dest.clone()) {
-            return None;
+    if parent {
+        let mut names = HashSet::new();
+        for source in sources {
+            let name = source.file_name()?;
+            if !names.insert(name) {
+                return None;
+            }
+            destinations.push(target.join(name));
         }
-        destinations.push(dest);
+    } else {
+        destinations.push(target.to_owned());
     }
+    let outputs = destinations
+        .iter()
+        .map(PathBuf::as_path)
+        .collect::<HashSet<_>>();
     // Check both directions across all mappings, including a source under
     // a different operand's output. Inputs have already been canonicalized.
     let inputs = sources.iter().map(PathBuf::as_path).collect::<HashSet<_>>();
@@ -239,13 +243,13 @@ fn plan_destinations(
         .any(|d| d.ancestors().any(|p| inputs.contains(p)))
         || sources
             .iter()
-            .any(|s| s.ancestors().any(|p| names.contains(p)))
+            .any(|s| s.ancestors().any(|p| outputs.contains(p)))
     {
         return None;
     }
     let mut existing = HashMap::new();
     let mut remaining = MAX_PATH_BYTES;
-    let mut prefixes = Vec::new();
+    let mut prefixes = Vec::with_capacity(sources.len());
     let attrs = fs
         .vattrs_each(&destinations, AttrsOptions::nofollow(Attributes::MODE))
         .ok()?;
@@ -668,6 +672,18 @@ mod tests {
         };
         assert!(plan(&["a/src".into(), "b/src".into()], "dest").is_none());
         assert!(plan(&["a/src".into()], "a/src").is_none());
+        // A different operand's destination would contain the second source.
+        fs::create_dir(dest.join("nested")).unwrap();
+        assert!(
+            plan_destinations(
+                &client,
+                &["a/src".into(), "dest/src/nested".into()],
+                Path::new("dest"),
+                true,
+                Policy::default(),
+            )
+            .is_none()
+        );
         let file = dest.join("data");
         symlink("../../a/src/data", &file).unwrap();
         assert!(plan(&["a/src".into()], "dest").is_none());

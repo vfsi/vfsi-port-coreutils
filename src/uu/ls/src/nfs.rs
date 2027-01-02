@@ -21,7 +21,7 @@ use uucore::vnfs::Session as Backend;
 
 use vnfs::directory::{Attributes, DirEntry};
 use vnfs::files::{ScalarExt, VfsiExt};
-use vnfs::helpers::{PathMapper, ResolvePath};
+use vnfs::helpers::{OperandPaths, PathMapper, ResolvePath};
 #[cfg(test)]
 use vnfs::posix::Posix;
 
@@ -121,14 +121,13 @@ pub fn try_open_vf(path: &Path, config: &Config) -> io::Result<Option<LsReadDir>
     if !uucore::vnfs::is_enabled() || !can_read_vf_metadata(config) {
         return Ok(None);
     }
-    let Some(mount) = uucore::vnfs::nfs_mount_root(path) else {
+    let Ok((mount, vpath)) = NfsMount::discover_at_root(path, ResolvePath::Follow) else {
         return Ok(None);
     };
     CTX.with(|c| {
         let mut ctx = c.borrow_mut();
         let ctx = context_for(&mut ctx, &mount)?;
 
-        let vpath = ctx.backend.paths().map(path, ResolvePath::Follow)?;
         let entries = match vnfs::with_mount!(ctx.backend, |fs| fs
             .list_with(&vpath, listing_options(attr_mask(config))))
         {
@@ -207,7 +206,7 @@ pub(crate) fn try_visit_walk_vf(
     {
         return Ok(WalkOutcome::Fallback);
     }
-    let Some(mount) = uucore::vnfs::nfs_mount_root(path) else {
+    let Ok((mount, vpath)) = NfsMount::discover_at_root(path, ResolvePath::Follow) else {
         return Ok(WalkOutcome::Fallback);
     };
     CTX.with(|c| {
@@ -220,7 +219,7 @@ pub(crate) fn try_visit_walk_vf(
         let outcome = vnfs::with_mount!(ctx.backend, |fs| visit_ordered(
             fs,
             ctx.backend.paths(),
-            path,
+            OperandPaths::new(path, &vpath),
             config,
             &mut callback
         ))?;
@@ -238,15 +237,11 @@ pub(crate) fn try_visit_walk_vf(
 fn visit_ordered<F: vnfs::Vfsi>(
     fs: &F,
     session: &PathMapper,
-    path: &Path,
+    paths: OperandPaths<'_>,
     config: &Config,
     callback: &mut impl FnMut(WalkEntry) -> uucore::error::UResult<()>,
 ) -> uucore::error::UResult<WalkOutcome> {
     use vnfs::directory::WalkControl;
-    let Ok(root) = session.map(path, ResolvePath::Follow) else {
-        return Ok(WalkOutcome::Fallback);
-    };
-    let paths = vnfs::helpers::OperandPaths::new(path, &root);
     let fields = attr_mask(config);
     let descend = |entry: &DirEntry| {
         entry
@@ -256,7 +251,7 @@ fn visit_ordered<F: vnfs::Vfsi>(
     let mut delivered = false;
     let mut output_error = None;
     let result = fs.walk_ordered_recoverable(
-        &root,
+        paths.backend_root(),
         fs.limits()
             .walk_options()
             .with_fields(fields)
@@ -534,6 +529,7 @@ mod tests {
     #[test]
     fn ordered_walk_distinguishes_backend_and_output_failures() {
         let root = tempfile::tempdir().unwrap();
+        let mapper = PathMapper::new(root.path()).unwrap();
         std::fs::create_dir(root.path().join("child")).unwrap();
         let config = Config::from(&crate::uu_app().get_matches_from(["ls", "-R"]), None).unwrap();
         let limits = vnfs::files::ResourceLimits::new()
@@ -544,8 +540,8 @@ mod tests {
         assert!(matches!(
             visit_ordered(
                 &backend,
-                &PathMapper::new(root.path()).unwrap(),
-                &file,
+                &mapper,
+                OperandPaths::new(&file, Path::new("/file")),
                 &config,
                 &mut |_| { panic!("a non-directory cannot emit a listing") }
             )
@@ -556,8 +552,8 @@ mod tests {
         let mut paths = Vec::new();
         let outcome = visit_ordered(
             &backend,
-            &PathMapper::new(root.path()).unwrap(),
-            root.path(),
+            &mapper,
+            OperandPaths::new(root.path(), Path::new("/")),
             &config,
             &mut |entry| {
                 paths.push(entry.path);
@@ -573,8 +569,8 @@ mod tests {
 
         let result = visit_ordered(
             &backend,
-            &PathMapper::new(root.path()).unwrap(),
-            root.path(),
+            &mapper,
+            OperandPaths::new(root.path(), Path::new("/")),
             &config,
             &mut |_| Err(uucore::error::USimpleError::new(1, "test output failure")),
         );
@@ -584,6 +580,7 @@ mod tests {
     #[test]
     fn ordered_walk_renders_the_operand_spelling_and_prunes_hidden_children() {
         let root = tempfile::tempdir().unwrap();
+        let mapper = PathMapper::new(root.path()).unwrap();
         std::fs::create_dir_all(root.path().join(".hidden/tree/child")).unwrap();
         std::fs::create_dir(root.path().join(".hidden/tree/.skip")).unwrap();
         let alias = root.path().join("alias");
@@ -594,8 +591,8 @@ mod tests {
         assert!(matches!(
             visit_ordered(
                 &backend,
-                &PathMapper::new(root.path()).unwrap(),
-                &alias,
+                &mapper,
+                OperandPaths::new(&alias, &mapper.map(&alias, ResolvePath::Follow).unwrap()),
                 &config,
                 &mut |entry| {
                     paths.push(entry.path);
